@@ -27,8 +27,8 @@ async function setup(options = {}) {
       await route.fulfill({contentType: 'image/png', body: fs.readFileSync('pmxbot/web/templates/pmxbot.png')});
       return;
     }
-    if (pathname === '/bot/admin/prompt_rules' || pathname === '/bot/admin/users') {
-      const filename = pathname.endsWith('/users') ? 'users.html' : 'prompt_rules.html';
+    if (['/bot/admin/prompt_rules', '/bot/admin/users', '/bot/admin/music_scoring'].includes(pathname)) {
+      const filename = path.basename(pathname) + '.html';
       await route.fulfill({contentType: 'text/html', body: fs.readFileSync(path.join(fixtures, filename), 'utf8')});
       return;
     }
@@ -697,5 +697,37 @@ for (const width of [360, 1400]) test(`prompt rules and permission forms are usa
   await grant.selectOption('0');
   assert.equal(await grant.inputValue(), '0');
   assert.equal(await page.locator('body').evaluate(body => body.scrollWidth <= window.innerWidth), true);
+  await page.close();
+});
+
+for (const width of [360, 1400]) test(`adaptive scoring preview and quote diagnostics at ${width}px`, async () => {
+  const page = await setup({width});
+  await page.goto('http://album.test/bot/admin/music_scoring');
+  assert.equal(await page.getByRole('heading', {name: 'Adaptive Music Scoring'}).count(), 1);
+  assert.equal(await page.locator('body').evaluate(body => body.scrollWidth <= window.innerWidth), true);
+  const form = page.locator('main form');
+  assert.equal(await form.locator('input[type=number]').count(), 5);
+  await form.locator('[name=recent_quote_probability]').fill('0.4');
+  await page.locator('summary').click();
+  await form.locator('[name=community_feedback_weight]').fill('0.2');
+  await form.evaluate(node => node.addEventListener('submit', event => {
+    event.preventDefault();
+    window.preview = Object.fromEntries(new FormData(node, event.submitter));
+  }));
+  await form.getByRole('button', {name: 'Preview chances'}).click();
+  assert.equal(await page.evaluate(() => window.preview.operation), 'preview');
+  assert.equal(await page.evaluate(() => window.preview.recent_quote_probability), '0.4');
+  assert.equal(await page.evaluate(() => window.preview.community_feedback_weight), '0.2');
+  assert.ok(await page.getByRole('region', {name: 'Band selection probabilities'}).isVisible());
+  const catalog = page.getByRole('region', {name: 'Album selection probabilities'});
+  assert.equal(await catalog.getByRole('columnheader', {name: 'Feedback'}).count(), 1);
+  assert.equal(await catalog.getByText('+0.000', {exact: true}).count(), 1);
+  assert.ok(await catalog.locator('tbody tr').count() > 0);
+  await catalog.getByText('Last selected', {exact: true}).scrollIntoViewIfNeeded();
+  assert.ok(await catalog.evaluate(node => node.scrollLeft > 0 || node.scrollWidth <= node.clientWidth));
+  if (process.env.BROWSER_SCREENSHOTS_DIR) {
+    await catalog.evaluate(node => { node.scrollLeft = 0; });
+    await page.screenshot({path: path.join(process.env.BROWSER_SCREENSHOTS_DIR, `scoring-${width}.png`), fullPage: true});
+  }
   await page.close();
 });

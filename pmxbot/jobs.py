@@ -412,21 +412,17 @@ def process_job(store, job, config):
             try:
                 result = cache.latest_album_image_record(job['album_id'])
             except ImageError:
-                generate_album_image(
+                result = generate_album_image(
                     MusicLibrary(cache.database),
                     cache,
                     job['album_id'],
                     job['requested_by'],
                     job['channel'],
                     include_metadata=False,
+                    return_record=True,
                     snapshot=inputs['album'],
                     exact_prompt=inputs['prompt'],
                 )
-                with closing(cache.read_connection()) as db:
-                    result = db.execute(
-                        'SELECT id FROM image_cache WHERE cache_key = ?',
-                        (cache.cache_key(inputs['prompt']),),
-                    ).fetchone()
         else:
             inputs = GenerationInputs(**json.loads(job['inputs_json']))
             if job.get('operation') == 'create_new':

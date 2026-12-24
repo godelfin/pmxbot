@@ -1,6 +1,7 @@
 """Explicit album operations and per-submission request identity (#48)."""
 
 import json
+import sqlite3
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 
@@ -41,6 +42,9 @@ def test_repeated_create_new_is_fresh_and_retry_is_idempotent(variation, api):
         jobs.append(identifier)
     assert len(set(jobs)) == 2  # Identical properties don't deduplicate pending jobs.
     post.assert_not_called()
+    with sqlite3.connect(cache.database) as db:
+        # Simulate the worker being the first process to run after an upgrade.
+        db.execute('DROP TABLE music_attempts')
     for _ in jobs:
         job = store.claim()
         assert job['operation'] == 'create_new'
@@ -48,6 +52,10 @@ def test_repeated_create_new_is_fresh_and_retry_is_idempotent(variation, api):
         process_job(store, job, pmxbot.config)
         assert store.get(job['id'])['status'] == 'succeeded'
     records = [cache.get_image(store.get(job)['result_image_id']) for job in jobs]
+    with sqlite3.connect(cache.database) as db:
+        assert db.execute(
+            "SELECT image_id FROM music_attempts WHERE source = 'create_new' ORDER BY image_id"
+        ).fetchall() == sorted((record['id'],) for record in records)
     assert records[0]['id'] != records[1]['id']
     assert records[0]['cache_key'] != records[1]['cache_key']
     assert records[0]['prompt'] == records[1]['prompt']
@@ -129,6 +137,10 @@ def test_edit_uses_selected_child_and_repeated_edit_is_fresh(variation, api):
         if api == 'responses':
             assert post.call_args.kwargs['json']['previous_response_id'] == 'resp_child'
     assert post.call_count == 3
+    with sqlite3.connect(cache.database) as db:
+        assert db.execute(
+            "SELECT count(*) FROM music_attempts WHERE source = 'variation' AND outcome = 'success'"
+        ).fetchone() == (3,)
     html = request()['body']
     assert "form.elements.source_image_id.value = String(data.image_id)" in html
     assert 'event.submitter' in html

@@ -121,6 +121,7 @@ class SQLiteQuotes(Quotes, storage.SQLiteStorage):
                 quoteid INTEGER NOT NULL,
                 library VARCHAR NOT NULL,
                 quote TEXT NOT NULL,
+                added_at TEXT,
                 PRIMARY KEY (quoteid)
             )
             '''
@@ -133,6 +134,11 @@ class SQLiteQuotes(Quotes, storage.SQLiteStorage):
             CREATE TABLE IF NOT EXISTS quote_log (quoteid varchar, logid INTEGER)
             '''
         self.db.execute(CREATE_QUOTES_TABLE)
+        if 'added_at' not in {
+            row[1] for row in self.db.execute('PRAGMA table_info(quotes)')
+        }:
+            # Unknown historical dates must never boost the whole library.
+            self.db.execute('ALTER TABLE quotes ADD COLUMN added_at TEXT')
         self.db.execute(CREATE_QUOTES_INDEX)
         self.db.execute(CREATE_QUOTE_LOG_TABLE)
         self.db.commit()
@@ -162,7 +168,7 @@ class SQLiteQuotes(Quotes, storage.SQLiteStorage):
         if not quote:
             # Do not add empty quotes
             return
-        ADD_QUOTE_SQL = 'INSERT INTO quotes (library, quote) VALUES (?, ?)'
+        ADD_QUOTE_SQL = 'INSERT INTO quotes (library, quote, added_at) VALUES (?, ?, CURRENT_TIMESTAMP)'
         res = self.db.execute(ADD_QUOTE_SQL, (lib, quote))
         quoteid = res.lastrowid
         query = 'SELECT id, message FROM LOGS order by datetime desc limit 1'

@@ -58,8 +58,8 @@ def test_music_prompt_and_shared_worker(
             (album_library, 'Second Album'),
         ],
     )
-    choose = Mock(side_effect=[1, 0])
-    monkeypatch.setattr(quotes.random, 'randrange', choose)
+    choose = Mock(side_effect=['Second Band', 'First Album'])
+    monkeypatch.setattr(images.music_scoring, 'draw', choose)
     thread = Mock()
     monkeypatch.setattr(images.threading, 'Thread', thread)
     try:
@@ -91,7 +91,9 @@ def test_music_prompt_and_shared_worker(
             else ''
         )
         assert (channel, nick) == ('#test', 'alice')
-        assert choose.call_count == 2
+        assert [
+            [q['text'] for q in call.args[0]] for call in choose.call_args_list
+        ] == [['First Band', 'Second Band'], ['First Album', 'Second Album']]
         assert 'queued' in images._start_image(
             'cat', '#test', 'bob', 'Looking up your image…'
         )
@@ -107,12 +109,13 @@ def test_music_empty_library(config, music_store, monkeypatch, missing):
             "INSERT INTO quotes (library, quote) VALUES ('band', 'A Band')"
         )
     start = Mock()
-    monkeypatch.setattr(images, '_start_image', start)
+    monkeypatch.setattr(images.threading, 'Thread', start)
     assert (
         images.music('#test', 'alice')
         == f'No {missing} entries found. Add one with !{missing} add: <text>.'
     )
     start.assert_not_called()
+    assert not images._busy.locked()
 
 
 def test_music_disabled(config, monkeypatch):
@@ -201,7 +204,7 @@ def test_music_lookup_latest_cached_image(config, post, r2, monkeypatch, argumen
     images._busy.acquire()
     try:
         assert images.music('#test', 'bob', argument) == (
-            'Band: Band; Album: Album; ' f"#1 {hosted_url(cache, 'newest')}"
+            'Band: Band; Album: Album; Image #1; ' f"#1 {hosted_url(cache, 'newest')}"
         )
     finally:
         images._busy.release()
@@ -222,6 +225,7 @@ def test_music_lookup_latest_cached_image(config, post, r2, monkeypatch, argumen
 def test_music_lookup_id_validation(config, monkeypatch, argument):
     library = Mock()
     library.get_album.return_value = {
+        'id': 1,
         'artist_name': 'Band',
         'title': 'Album',
         'format': None,
@@ -229,8 +233,8 @@ def test_music_lookup_id_validation(config, monkeypatch, argument):
         'genre': None,
     }
     monkeypatch.setattr(images, 'MusicLibrary', Mock(return_value=library))
-    lookup = Mock(return_value=URL)
-    monkeypatch.setattr(images.ImageCache, 'latest_album_image', lookup)
+    lookup = Mock(return_value={'id': 42, 'hosted_url': URL})
+    monkeypatch.setattr(images.ImageCache, 'latest_album_image_record', lookup)
     assert images.music('#test', 'alice', argument).endswith(f'#1 {URL}')
     library.get_album.assert_called_once_with(1)
     lookup.assert_called_once_with(1)
@@ -313,10 +317,12 @@ def test_music_result_ids_persist_and_distinguish_albums(config, post):
     assert first_result == [
         f"alice: #{first['id']} {hosted_url(cache, album_prompt(first))}",
         f"{ALBUMS_URL}albums/{first['id']}",
+        'Image #1 · !music up 1 or !music down 1',
     ]
     assert result(second['id']) == [
         f"alice: #{second['id']} {hosted_url(cache, album_prompt(second))}",
         f"{ALBUMS_URL}albums/{second['id']}",
+        'Image #2 · !music up 2 or !music down 2',
     ]
     assert result(first['id']) == first_result
     assert post.call_count == 2
@@ -1000,6 +1006,7 @@ def test_music_result_delivery_to_irc(config, post, monkeypatch):
     assert [call.args[0] for call in bot._conn.socket.write.call_args_list] == [
         f'PRIVMSG #test :alice: #1 {hosted_url(cache, album_prompt(album))}\r\n'.encode(),
         f'PRIVMSG #test :{ALBUMS_URL}albums/1\r\n'.encode(),
+        'PRIVMSG #test :Image #1 · !music up 1 or !music down 1\r\n'.encode(),
     ]
     assert not images._busy.locked()
 

@@ -132,7 +132,15 @@ def main():
             )
         previous_user = auth.current_user
         patch.setattr(auth, 'current_user', lambda: manager)
-        for name in ('prompt_rules', 'users'):
+        with sqlite3.connect(cache.database) as db:
+            db.execute(
+                'CREATE TABLE quotes (quoteid INTEGER PRIMARY KEY, library TEXT, quote TEXT, added_at TEXT)'
+            )
+            db.executemany(
+                'INSERT INTO quotes(library, quote, added_at) VALUES (?, ?, CURRENT_TIMESTAMP)',
+                [('band', 'New band'), ('album', 'New title')],
+            )
+        for name in ('prompt_rules', 'users', 'music_scoring'):
             output.joinpath(name + '.html').write_text(
                 request('/admin/' + name)['body'], encoding='utf-8'
             )

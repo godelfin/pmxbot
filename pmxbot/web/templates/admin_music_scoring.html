@@ -1,0 +1,99 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Adaptive Music Scoring</title>
+<style>
+body { margin: 0; font: .9rem/1.5 Verdana, Arial, sans-serif; color: #252b34; background: #f4f6f8; }
+main { max-width: 70rem; margin: auto; padding: 1rem; }
+h1 { font-size: 1.55rem; margin-top: 0; }
+h2 { font-size: 1.25rem; margin: 2rem 0 .4rem; }
+.panel, .catalog { background: white; border: 1px solid #d4dbe2; border-radius: .5rem; }
+.panel { padding: 1rem; }
+.fields { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(100%, 19rem),1fr)); gap: 1.25rem; }
+.fields label { display: grid; gap: .35rem; align-content: start; font-weight: bold; }
+small { font-weight: normal; color: #465667; font-size: .82rem; }
+.panel input, .panel button { font: inherit; padding: .6rem; border: 1px solid #8a9baa; border-radius: .3rem; min-width: 0; }
+.panel input { font-weight: normal; }
+.actions { display: flex; flex-wrap: wrap; gap: .75rem; margin-top: 1.25rem; }
+.panel button { cursor: pointer; color: #135ba1; background: white; border-color: #135ba1; }
+button[value=save] { background: #135ba1; color: white; }
+:focus-visible { outline: 3px solid #135ba1; outline-offset: 3px; }
+[role=alert], [role=status] { padding: .75rem; background: #e1eefb; }
+[role=alert] { color: #842626; background: #fff2f2; }
+.catalog { overflow: auto; max-height: 65vh; }
+table { width: 100%; border-spacing: 0; font-variant-numeric: tabular-nums; font-size: .82rem; }
+th, td { padding: .75rem; text-align: right; border-bottom: 1px solid #d4dbe2; }
+thead th { position: sticky; top: 0; background: #dfe6ed; }
+th:first-child { text-align: left; width: 12rem; min-width: 12rem; overflow-wrap: anywhere; position: sticky; left: 0; }
+thead th { z-index: 1; }
+thead th:first-child { z-index: 2; }
+tbody th { background: white; }
+tbody tr:nth-child(even) th { background: #f4f6f8; }
+@media (max-width: 36rem) {
+  th:first-child { min-width: 7rem; width: 7rem; }
+  th, td { padding: .5rem; }
+}
+tbody tr:nth-child(even) { background: #f4f6f8; }
+td { white-space: nowrap; }
+summary { cursor: pointer; margin-bottom: .75rem; }
+</style>
+</head>
+<body>
+{% include "auth_nav.html" %}
+<main>
+<h1>Adaptive Music Scoring</h1>
+<p><code>!music</code> picks a band and an album title independently. Each image vote counts for both quotes, even when they appear with different partners.</p>
+{% if error %}<p role="alert">{{ error }} The diagnostics use saved settings.</p>{% endif %}
+<form class="panel" method="post" action="{{ base }}/admin/music_scoring">
+<input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+<div class="fields">
+{% macro setting(key, label, description) %}
+<label>{{ label }}<input type="number" step="any" name="{{ key }}" value="{{ values.get(key, '') }}" required>
+<small>{{ description }}</small></label>
+{% endmacro %}
+{{ setting('recent_quote_minutes', 'New quote window (minutes)', 'Give each new quote priority until its first selection or the end of this window. Use 1 to 1440 minutes.') }}
+{{ setting('recent_quote_probability', 'New quote probability', 'Use 0 to 1. At 0.8, waiting quotes share 80% of draws in their library. The rest draw from everyone.') }}
+</div>
+<details style="margin-top: 1rem">
+<summary>Adjust voting and safety weights</summary>
+<div class="fields">
+{{ setting('community_feedback_weight', 'Vote weight', 'From 0 to 10. At 0.35, votes can raise the normal weight by at most 35%.') }}
+{{ setting('safety_penalty_weight', 'Safety penalty', 'From 0 to 10. Higher values reduce the chances of quotes with confirmed safety rejections.') }}
+{{ setting('minimum_selection_weight', 'Minimum weight', 'From 0.0001 to 1. A higher floor gives low-rated quotes more chances.') }}
+</div>
+</details>
+<div class="actions">
+<button name="operation" value="preview">Preview chances</button>
+<button name="operation" value="save">Save settings</button>
+<button name="operation" value="reset" formnovalidate>Restore defaults</button>
+</div>
+</form>
+<h2>Quote diagnostics</h2>
+{% if preview %}<p role="status">Unsaved preview. Selection history and artwork are unchanged.</p>{% endif %}
+<p>Chance is the probability of choosing a quote on the next draw from its library. All times are UTC.</p>
+<p>Feedback ranges from −1 to +1. We divide net votes by the total vote count plus four to temper early votes.</p>
+{% for kind, pool in pools.items() %}
+<h3>{{ 'Bands' if kind == 'band' else 'Album titles' }} ({{ pool|length }})</h3>
+{% if pool %}
+<div class="catalog" role="region" aria-label="{{ kind|capitalize }} selection probabilities" tabindex="0">
+<table>
+<thead><tr><th>Quote</th><th>Chance</th><th>Priority</th><th>Feedback</th><th>Net votes</th><th>Up</th><th>Down</th><th>Safety rejections</th><th>Weight</th><th>Added</th><th>Last selected</th></tr></thead>
+<tbody>
+{% for row in pool|sort(attribute='chance', reverse=true) %}
+<tr><th scope="row">{{ row.text }}</th>
+<td>{{ '%.4g'|format(row.chance * 100) }}%</td>
+<td>{{ 'Waiting' if row.waiting else 'Normal' }}</td>
+<td>{{ '%+.3f'|format(row.feedback) }}</td>
+<td>{{ row.up - row.down }}</td><td>{{ row.up }}</td><td>{{ row.down }}</td><td>{{ row.safety }}</td>
+<td>{{ '%.3f'|format(row.weight) }}</td>
+<td>{{ row.added_at or 'Unknown' }}</td><td>{{ row.last_selected or 'Never' }}</td></tr>
+{% endfor %}
+</tbody></table>
+</div>
+{% else %}<p>No quotes in this library. Add one with <code>!{{ kind }} add: &lt;text&gt;</code>.</p>{% endif %}
+{% endfor %}
+</main>
+</body>
+</html>

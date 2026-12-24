@@ -286,18 +286,26 @@ external deletion; delete the corresponding SQLite row to generate a new
 image. Files and rows are retained until manually removed. Use one bot process
 per cache; simultaneous processes sharing a cache are not coordinated.
 
-``!music`` selects a random band and album from the quote libraries, persists
-that pair in separate ``artists`` and ``albums`` tables in the main SQLite
-database, and immediately starts the shared image generation/cache/upload
-worker. New albums save the randomly selected genre, format, and format
-description. Selecting the same artist/title again (ignoring case, Unicode
-normalization, and whitespace) reuses its album ID and original metadata.
-The acknowledgement includes the selected metadata; the completed reply is
-``#<album ID> <hosted URL>``. Empty quote libraries do not create albums.
+``!music`` picks a random band and album title independently from their
+quote libraries. For 15 minutes after you add a quote, it gets priority
+until its first selection. By default, waiting quotes share 80% of draws
+in their library. The remaining draws use all quotes. When no quotes are
+waiting, all draws use the full library.
+
+An upvote improves the odds of both the band and the title with any
+future partner. Downvotes and confirmed safety rejections reduce their
+odds. The bot saves new combinations and reuses existing albums.
+
+Use ``!music up 42``, ``!music down 42``, ``!music unvote 42`` or
+``!music score 42`` with the **image ID** in the announcement. Vote changes
+require an IRC account identified by the server. Administrators can preview
+and tune the odds in Adaptive Music Scoring. See
+`the scoring guide <docs/music-scoring.rst>`_ for details.
+
 ``!music <album ID>`` (also ``!music #<album ID>``) returns the most recently
 created cached image with a hosted URL linked to that album, without generating
-or uploading an image. The reply includes the saved band, album title, format,
-format description, and genre, followed by the album ID and image URL.
+or uploading an image. The reply includes the band, title, image ID, album ID
+and image URL.
 Unknown IDs and albums without a hosted cached image
 return an explanatory message.
 
@@ -321,8 +329,7 @@ rejected when recording a link.
 Completed music migrations are no longer run at startup. Obsolete scalar columns
 in older ``albums`` tables are ignored; fresh databases omit them. Older branch
 code must not write to a migrated database. There is no revision/version model, preferred
-image, or semantic ordering of images. There are no new IRC commands or
-delayed-generation workflows.
+image, or semantic ordering of images.
 
 Album IDs identify artist/title pairs rather than individual rendered images.
 Album and image IDs are independent. New album IDs follow the album sequence;

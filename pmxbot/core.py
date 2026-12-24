@@ -482,7 +482,7 @@ class Bot(metaclass=abc.ABCMeta):
         for message in augmented:
             self.out(message.channel, message, not message.secret)
 
-    def handle_action(self, channel, nick, msg):
+    def handle_action(self, channel, nick, msg, *, irc_account=None):
         "Core message parser and dispatcher"
 
         if self._handle_silent_control(msg):
