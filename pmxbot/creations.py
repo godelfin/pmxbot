@@ -2,13 +2,13 @@
 
 import json
 import sqlite3
-from collections.abc import Mapping
 from contextlib import closing
 from dataclasses import asdict, replace
 
 from . import albums
 from .images import ImageError
 from .music import GenerationInputs, MusicLibrary, normalize
+from .music_scoring import quote_entries
 from .users import UserStore
 from .urls import public_application_url
 
@@ -33,32 +33,14 @@ def creation_suggestions(db, configured):
             'ORDER BY artists.normalized_name, albums.normalized_title'
         )
     ]
-    libraries = (
-        {
-            name.lower(): library
-            for name, library in configured.items()
-            if isinstance(name, str) and isinstance(library, str) and library.strip()
-        }
-        if isinstance(configured, Mapping)
-        else {}
-    )
-    has_quotes = db.execute(
-        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'quotes'"
-    ).fetchone()
+    entries = quote_entries(db, configured)
     choices = {}
     for name, field, output in (
         ('band', 'artist', 'artist_names'),
         ('album', 'title', 'album_titles'),
     ):
         values = [row[field] for row in suggestions]
-        if has_quotes:
-            values.extend(
-                row[0]
-                for row in db.execute(
-                    'SELECT quote FROM quotes WHERE library = ? ORDER BY quoteid',
-                    (libraries.get(name, name),),
-                )
-            )
+        values.extend(row["text"] for row in entries[name].values())
         unique = {}
         for value in values:
             if value and normalize(value):

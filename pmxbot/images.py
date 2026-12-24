@@ -17,7 +17,6 @@ import tempfile
 import threading
 import unicodedata
 import uuid
-from collections.abc import Mapping
 from contextlib import closing
 from io import BytesIO
 from pathlib import Path
@@ -31,7 +30,7 @@ from PIL import Image, ImageOps
 
 import pmxbot
 
-from . import music_scoring, quotes, urls
+from . import music_scoring, urls
 from .core import SwitchChannel, command, execdelay
 from .music import MusicLibrary, generate_album_image
 
@@ -1420,7 +1419,7 @@ def _music_vote(parts, account):
         return str(exc)
     except (sqlite3.Error, OSError, ImageError):
         return 'Could not access image votes.'
-    return f'Image #{image_id}: {up} up, {down} down, score {music_scoring.image_score(up, down):+.3f}'
+    return f'Image #{image_id}: {up} up, {down} down, net {up - down:+d}'
 
 
 @command()
@@ -1452,38 +1451,24 @@ def music(channel, nick, rest='', irc_account=None):
     try:
         library = MusicLibrary(image_database_path(pmxbot.config))
         with closing(library.connect()) as db:
-            selected_album = music_scoring.select_album(db)
+            pools = music_scoring.quote_pools(
+                db,
+                music_scoring.Settings.load(db),
+                pmxbot.config.get('quote_libraries', {}),
+            )
     except (sqlite3.Error, OSError, ImageError, ValueError):
-        return 'Could not select an album. Check music storage and scoring settings.'
-    if selected_album:
-        return _start_image(
-            None, channel, nick, None, album_data={'album_id': selected_album['id']}
-        )
-    # Bootstrap an empty catalog using the original configured quote libraries.
-    configured = pmxbot.config.get('quote_libraries', {})
-    libraries = (
-        {
-            name.lower(): library
-            for name, library in configured.items()
-            if isinstance(name, str) and isinstance(library, str) and library.strip()
-        }
-        if isinstance(configured, Mapping)
-        else {}
-    )
-    selected = {}
-    for name in ('band', 'album'):
-        value, _, _ = quotes.Quotes.store.lookup(library=libraries.get(name, name))
-        if not value:
+        return 'Could not select quotes. Check music storage and scoring settings.'
+    for name, pool in pools.items():
+        if not pool:
             return f'No {name} entries found. Add one with !{name} add: <text>.'
-        selected[name] = value
     return _start_image(
         None,
         channel,
         nick,
         None,
         album_data={
-            'artist': selected['band'],
-            'title': selected['album'],
+            'artist': music_scoring.draw(pools['band']),
+            'title': music_scoring.draw(pools['album']),
         },
     )
 
@@ -1502,12 +1487,6 @@ def _cached_reply(album, image, *, include_id=False):
     link = f"#{album['id']} {image['hosted_url']}"
     reply = f'{details}; {link}'
     return reply if len(reply.encode()) <= 400 else [details, link]
-
-
-def _selected_album(library, data, nick):
-    if 'album_id' in data:
-        return library.get_album(data['album_id'])
-    return library.create_album(**data, created_by=nick)
 
 
 def _record_selection(library, album_id):
@@ -1533,7 +1512,7 @@ def _start_image(rest, channel, nick, acknowledgement, album_data=None):
         snapshot = None
         if album_data is not None:
             library = MusicLibrary(cache.database)
-            album = _selected_album(library, album_data, nick)
+            album = library.create_album(**album_data, created_by=nick)
             album_id = album['id']
             snapshot = dict(
                 album,
@@ -1581,7 +1560,7 @@ def _queue_music(album_data, channel, nick):
 
         cache = ImageCache(pmxbot.config)
         library = MusicLibrary(cache.database)
-        album = _selected_album(library, album_data, nick)
+        album = library.create_album(**album_data, created_by=nick)
         try:
             image = cache.latest_album_image_record(album['id'])
         except ImageError:

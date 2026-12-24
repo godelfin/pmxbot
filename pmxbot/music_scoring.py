@@ -3,16 +3,17 @@
 import json
 import math
 import random
+from collections.abc import Mapping
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
+
+from .music import normalize
 
 
 @dataclass(frozen=True)
 class Settings:
-    new_album_window_days: int = 30
-    new_album_selection_probability: float = 0.667
-    established_album_selection_probability: float = 0.333
-    reliability_weight: float = 0.40
+    recent_quote_minutes: int = 15
+    recent_quote_probability: float = 0.8
     community_feedback_weight: float = 0.35
     safety_penalty_weight: float = 0.60
     minimum_selection_weight: float = 0.05
@@ -30,9 +31,9 @@ class Settings:
                 raise ValueError(f'{label} must be a number.') from None
             if isinstance(value, bool) or not math.isfinite(number):
                 raise ValueError(f'{label} must be a finite number.')
-            if key == 'new_album_window_days':
-                if not number.is_integer() or not 1 <= number <= 3650:
-                    raise ValueError('Choose a whole number of days from 1 to 3650.')
+            if key == 'recent_quote_minutes':
+                if not number.is_integer() or not 1 <= number <= 1440:
+                    raise ValueError('Choose a whole number of minutes from 1 to 1440.')
                 number = int(number)
             elif key.endswith('_probability'):
                 if not 0 <= number <= 1:
@@ -45,20 +46,18 @@ class Settings:
             elif not 0 <= number <= 10:
                 raise ValueError(f'{label} must be between 0 and 10.')
             parsed[key] = number
-        settings = cls(**parsed)
-        if not math.isclose(
-            settings.new_album_selection_probability
-            + settings.established_album_selection_probability,
-            1,
-            rel_tol=1e-12,
-        ):
-            raise ValueError('The two pool probabilities must add up to 1.')
-        return settings
+        return cls(**parsed)
 
     @classmethod
     def load(cls, db):
         row = db.execute('SELECT settings FROM music_scoring WHERE id = 1').fetchone()
-        return cls.parse(json.loads(row[0])) if row else cls()
+        if not row:
+            return cls()
+        saved = json.loads(row[0])
+        # Ignore obsolete catalog settings while preserving shared weights.
+        return cls.parse(
+            {key: saved.get(key, default) for key, default in asdict(cls()).items()}
+        )
 
     def save(self, db):
         values = asdict(self)
@@ -133,10 +132,6 @@ def attempt(db, inputs, key, source):
         )
 
 
-def image_score(up, down):
-    return (up - down) / (up + down + 4)
-
-
 def vote(db, image_id, account, action):
     """Read or change one account's vote on an existing album image."""
     if (
@@ -171,89 +166,100 @@ def vote(db, image_id, account, action):
     ).fetchone()
 
 
-def diagnostics(db, settings):
-    """One row per release. Aggregate votes and attempts separately to avoid fan-out."""
-    feedback = {}
+def quote_entries(db, configured):
+    """Use the same normalized labels in the music draw and creation form."""
+    libraries = {
+        key.lower(): value
+        for key, value in (
+            configured.items() if isinstance(configured, Mapping) else ()
+        )
+        if isinstance(key, str) and isinstance(value, str) and value.strip()
+    }
+    entries = {'band': {}, 'album': {}}
+    columns = {row[1] for row in db.execute('PRAGMA table_info(quotes)')}
+    if not columns:
+        return entries
+    # The viewer can open a legacy library before the bot upgrades it.
+    date = 'added_at' if 'added_at' in columns else 'NULL'
+    for kind, quotes in entries.items():
+        for text, added_at in db.execute(
+            f'SELECT quote, {date} FROM quotes WHERE library = ? ORDER BY quoteid',
+            (libraries.get(kind, kind),),
+        ):
+            key = normalize(text) if text else ''
+            if key:
+                quotes.setdefault(key, {'text': text.strip(), 'added_at': added_at})
+    return entries
+
+
+def quote_pools(db, settings, configured):
+    """Credit each image's votes and rejections equally to both quote libraries."""
+    entries = quote_entries(db, configured)
+    for quotes in entries.values():
+        for quote in quotes.values():
+            quote.update(up=0, down=0, safety=0, last_selected=None)
+    votes = {}
     if db.execute('SELECT 1 FROM music_votes LIMIT 1').fetchone():
         for album_id, up, down in db.execute(
-            '''
-            SELECT album_id, sum(vote = 1), sum(vote = -1)
+            """SELECT album_id, sum(vote = 1), sum(vote = -1)
             FROM music_votes JOIN image_cache ON image_cache.id = music_votes.image_id
-            JOIN album_images USING(cache_key) GROUP BY album_id, image_id'''
+            JOIN album_images USING(cache_key) GROUP BY album_id"""
         ):
-            totals = feedback.setdefault(album_id, {'up': 0, 'down': 0, 'scores': []})
-            totals['up'] += up
-            totals['down'] += down
-            totals['scores'].append(image_score(up, down))
-    rows = db.execute(
-        '''
-        SELECT albums.id, artists.name AS artist, title, albums.created_at,
-            julianday('now') - julianday(albums.created_at) BETWEEN 0 AND ? AS fresh,
-            last_selected, count(m.id) AS attempts,
-            coalesce(sum(outcome = 'success'), 0) AS successes,
-            coalesce(sum(outcome = 'invalid_request'), 0) AS invalid,
-            coalesce(sum(outcome = 'safety_rejection'), 0) AS safety
+            votes[album_id] = up, down
+    for album_id, artist, title, safety, last in db.execute(
+        """SELECT albums.id, normalized_name, normalized_title, count(m.id), last_selected
         FROM albums JOIN artists ON artists.id = albums.artist_id
-        LEFT JOIN music_attempts m ON m.album_id = albums.id
-        LEFT JOIN music_selections s ON s.album_id = albums.id
-        GROUP BY albums.id ORDER BY albums.id''',
-        (settings.new_album_window_days,),
-    )
-    result = []
-    for row in rows:
-        votes = feedback.get(row['id'], {'up': 0, 'down': 0, 'scores': []})
-        scores = votes['scores']
-        community = sum(scores) / len(scores) if scores else 0
-        successes, invalid, safety = row['successes'], row['invalid'], row['safety']
-        reliability = (successes - invalid) / (successes + invalid + 4)
-        penalty = safety / (safety + 4)
-        weight = max(
-            settings.minimum_selection_weight,
-            1
-            + settings.reliability_weight * reliability
-            + settings.community_feedback_weight * community
-            - settings.safety_penalty_weight * penalty,
+        LEFT JOIN music_attempts m ON m.album_id = albums.id AND m.outcome = 'safety_rejection'
+        LEFT JOIN music_selections s ON s.album_id = albums.id GROUP BY albums.id"""
+    ):
+        up, down = votes.get(album_id, (0, 0))
+        for quote in (entries['band'].get(artist), entries['album'].get(title)):
+            if quote is None:
+                continue
+            quote['up'] += up
+            quote['down'] += down
+            quote['safety'] += safety
+            if last and last > (quote['last_selected'] or ''):
+                quote['last_selected'] = last
+
+    start, now = db.execute(
+        "SELECT datetime('now', ?), CURRENT_TIMESTAMP",
+        (f'-{settings.recent_quote_minutes} minutes',),
+    ).fetchone()
+    pools = {kind: list(quotes.values()) for kind, quotes in entries.items()}
+    for pool in pools.values():
+        _set_chances(pool, settings, start, now)
+    return pools
+
+
+def _set_chances(pool, settings, start, now):
+    """Mix the usual weighted draw with a uniform draw among waiting quotes."""
+    for quote in pool:
+        added = quote['added_at'] or ''
+        quote['waiting'] = (
+            start <= added <= now and (quote['last_selected'] or '') < added
         )
-        result.append(
-            dict(
-                row,
-                fresh=bool(row['fresh']),
-                up=votes['up'],
-                down=votes['down'],
-                reliability=reliability,
-                community=community,
-                penalty=penalty,
-                weight=weight,
-            )
+        net = quote['up'] - quote['down']
+        bonus = settings.community_feedback_weight * max(net, 0)
+        penalty = (
+            settings.community_feedback_weight * max(-net, 0)
+            + settings.safety_penalty_weight * quote['safety']
         )
-    return result
+        quote['weight'] = max(
+            settings.minimum_selection_weight, (1 + bonus) / (1 + penalty)
+        )
+    waiting = sum(q['waiting'] for q in pool)
+    boost = settings.recent_quote_probability if waiting else 0
+    total = sum(q['weight'] for q in pool)
+    for quote in pool:
+        quote['chance'] = (1 - boost) * quote['weight'] / total
+        if quote['waiting']:
+            quote['chance'] += boost / waiting
 
 
-class Selection:
-    """Snapshot shared by live draws and the read-only probability preview."""
-
-    def __init__(self, rows, settings):
-        self.pools = {True: [], False: []}
-        for row in rows:
-            self.pools[row['fresh']].append(row)
-        self.probability = settings.new_album_selection_probability
-        if not all(self.pools.values()):
-            self.probability = float(bool(self.pools[True]))
-        for fresh, pool in self.pools.items():
-            share = self.probability if fresh else 1 - self.probability
-            total = sum(row['weight'] for row in pool)
-            for row in pool:
-                row['chance'] = share * row['weight'] / total
-
-    def draw(self, rng=random):
-        pool = self.pools[rng.random() < self.probability]
-        if pool:
-            return rng.choices(pool, weights=[row['weight'] for row in pool])[0]
-
-
-def select_album(db, rng=random):
-    settings = Settings.load(db)
-    return Selection(diagnostics(db, settings), settings).draw(rng)
+def draw(pool, rng=random):
+    """Draw one quote using exactly the chances shown in the admin preview."""
+    return rng.choices(pool, weights=[q['chance'] for q in pool])[0]['text']
 
 
 def selected(db, album_id):

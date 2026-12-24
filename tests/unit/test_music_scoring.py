@@ -5,7 +5,7 @@
 import json
 import random
 from contextlib import closing
-from dataclasses import asdict, replace
+from dataclasses import asdict
 from unittest.mock import Mock
 
 import irc.client
@@ -13,90 +13,95 @@ import pytest
 import requests
 
 import pmxbot
-from pmxbot import images
+from pmxbot import images, quotes
 from pmxbot import music_scoring as scoring
 from pmxbot.dictlib import ConfigDict
 from pmxbot.irc import LoggingCommandBot, verified_account
 from pmxbot.music import MusicLibrary, generate_album_image
 from pmxbot.users import UserStore
-from tests.unit.test_images import config, post, r2  # noqa: F401
+from tests.unit.test_images import config, music_store, post, r2  # noqa: F401
 from tests.unit.test_web_auth import web  # noqa: F401
 
 
 @pytest.fixture
-def catalog(config):
+def catalog(config, music_store):
     cache = images.ImageCache(config)
     library = MusicLibrary(cache.database)
     library.create_album('Band', 'Old')
     library.create_album('Band', 'New')
-    with closing(library.connect()) as db, db:
-        db.execute(
-            "UPDATE albums SET created_at = datetime('now', '-31 days') WHERE id = 1"
-        )
-        db.execute("UPDATE artists SET created_at = '1999-01-01'")
+    music_store.db.execute(
+        'CREATE TABLE logs (id INTEGER, message TEXT, datetime TEXT)'
+    )
+    music_store.db.executemany(
+        'INSERT INTO quotes(library, quote) VALUES (?, ?)',
+        [('band', 'Band'), ('band', 'Other'), ('album', 'Old'), ('album', 'New')],
+    )
     return library, cache
 
 
-def test_seeded_distribution_and_age(catalog):
-    library, _ = catalog
-    settings = scoring.Settings()
+def scores(library, **options):
     with closing(library.connect()) as db:
-        rows = scoring.diagnostics(db, settings)
-        assert [r['fresh'] for r in rows] == [False, True]
-        selection = scoring.Selection(rows, settings)
-        assert rows[1]['chance'] == pytest.approx(0.667)
-        rng = random.Random(42)
-        count = sum(selection.draw(rng)['fresh'] for _ in range(30000))
-        assert count / 30000 == pytest.approx(0.667, abs=0.01)
-        assert scoring.Selection([], settings).draw() is None
-        for row in rows:
-            assert scoring.Selection([row], settings).draw() == row
-            assert row['chance'] == 1
-        assert all(
-            r['fresh']
-            for r in scoring.diagnostics(
-                db, replace(settings, new_album_window_days=32)
-            )
-        )
-        assert not db.execute('SELECT * FROM music_selections').fetchall()
+        return scoring.quote_pools(db, scoring.Settings(**options), {})
 
 
-def test_within_pool_weighted_distribution():
-    rows = [{'fresh': True, 'weight': weight} for weight in (0.25, 1)]
+@pytest.mark.parametrize('kind', ['band', 'album'])
+def test_new_quote_priority_then_normal_after_selection_or_expiry(catalog, kind):
+    library, _ = catalog
+    assert quotes.quote_command('add: Fresh', library=kind) == f'{kind} added!'
+    pool = scores(library)[kind]
+    assert [q['waiting'] for q in pool] == [False, False, True]
     rng = random.Random(42)
-    selection = scoring.Selection(rows, scoring.Settings())
-    count = sum(selection.draw(rng) is rows[0] for _ in range(10000))
-    assert count / 10000 == pytest.approx(0.2, abs=0.015)
+    hits = sum(scoring.draw(pool, rng) == 'Fresh' for _ in range(10000))
+    assert hits / 10000 == pytest.approx(0.8 + 0.2 / 3, abs=0.015)
+    pair = ('Fresh', 'Old') if kind == 'band' else ('Band', 'Fresh')
+    album = library.create_album(*pair)
+    with closing(library.connect()) as db, db:
+        scoring.selected(db, album['id'])
+    assert all(q['chance'] == pytest.approx(1 / 3) for q in scores(library)[kind])
+    quotes.quote_command('add: Expired', library=kind)
+    with closing(library.connect()) as db, db:
+        db.execute(
+            "UPDATE quotes SET added_at=datetime('now','-16 minutes') WHERE quote='Expired'"
+        )
+    assert not scores(library)[kind][-1]['waiting']
+    assert scores(library, recent_quote_minutes=20)[kind][-1]['waiting']
 
 
-def test_upgrade_preserves_undated_album_and_image(config, post):
+def test_waiting_quotes_share_boost_without_duplicate_tickets(catalog, music_store):
+    library, _ = catalog
+    for value in ('Fresh', ' ＦＲＥＳＨ ', 'Another'):
+        music_store.add(value, library='album')
+    pools = scores(library)
+    assert [q['chance'] for q in pools['album']] == pytest.approx(
+        [0.05, 0.05, 0.45, 0.45]
+    )
+    assert [q['chance'] for q in pools['band']] == [0.5, 0.5]
+
+
+def test_upgrade_preserves_old_quotes_and_images(config, post):
     cache = images.ImageCache(config)
     cache.get('historical')
-    key = cache.cache_key('historical')
-    with closing(cache.connect()) as db:
-        db.executescript(
-            """
-            CREATE TABLE artists (id INTEGER PRIMARY KEY, name TEXT, normalized_name TEXT UNIQUE, created_by TEXT);
-            INSERT INTO artists VALUES(9, 'A', 'a', 'alice');
-            CREATE TABLE albums (id INTEGER PRIMARY KEY AUTOINCREMENT, artist_id INTEGER,
-                title TEXT, normalized_title TEXT, created_by TEXT, genre TEXT, format TEXT,
-                format_description TEXT, description TEXT, UNIQUE(artist_id, normalized_title));
-            INSERT INTO albums(id, artist_id, title, normalized_title) VALUES (17, 9, 'Old', 'old');
-            CREATE TABLE album_images (album_id INTEGER, cache_key TEXT, PRIMARY KEY(album_id, cache_key));
-        """
-        )
-        db.execute('INSERT INTO album_images VALUES(17, ?)', (key,))
     library = MusicLibrary(cache.database)
-    library.create_album('A', 'Old')
-    library.create_album('A', 'Recent')
+    album = library.create_album('Band', 'Title')
+    library.record_image(album['id'], cache.cache_key('historical'))
+    with closing(library.connect()) as db, db:
+        db.execute(
+            'CREATE TABLE quotes (quoteid INTEGER PRIMARY KEY, library TEXT, quote TEXT)'
+        )
+        db.execute("INSERT INTO quotes VALUES (17,'band','Band')")
+        db.execute('CREATE TABLE logs (id INTEGER, message TEXT, datetime TEXT)')
+    assert not scores(library)['band'][0]['waiting']
     for _ in range(2):
-        with closing(library.connect()) as db:
-            old, new = scoring.diagnostics(db, scoring.Settings())
-            assert old['created_at'] is None and not old['fresh']
-            assert old['attempts'] == old['up'] == old['down'] == 0
-            assert old['weight'] == new['weight'] == 1
-            assert new['fresh'] and new['created_at']
-        assert cache.latest_album_image_record(17)['id'] == 1
+        with closing(quotes.SQLiteQuotes(config['database'])) as store:
+            assert store.db.execute(
+                'SELECT added_at FROM quotes WHERE quoteid=17'
+            ).fetchone() == (None,)
+        old = scores(library)['band'][0]
+        assert not old['waiting'] and old['weight'] == 1
+        assert cache.latest_album_image_record(album['id'])['id'] == 1
+    with closing(quotes.SQLiteQuotes(config['database'])) as store:
+        store.add('Fresh', library='band')
+    assert scores(library)['band'][1]['waiting']
     post.assert_called_once()
 
 
@@ -126,17 +131,14 @@ def test_failure_categories(catalog, post, error, category):
     with pytest.raises((images.ImageError, RuntimeError)):
         generate_album_image(library, cache, 1)
     with closing(library.connect()) as db:
-        row = scoring.diagnostics(db, scoring.Settings())[0]
+        row = scores(library)['band'][0]
         attempt = db.execute('SELECT * FROM music_attempts').fetchone()
         assert attempt['outcome'] == category
         assert attempt['provider_error_code'] == (
             'rate_limit_exceeded' if category == 'rate_limit' else None
         )
         assert attempt['started_at'] and attempt['completed_at']
-        assert row['attempts'] == 1 and not row['safety']
-        assert row['weight'] == pytest.approx(
-            0.92 if category == 'invalid_request' else 1
-        )
+        assert not row['safety'] and row['weight'] == 1
 
 
 def test_confirmed_safety_and_floor(catalog, post):
@@ -147,22 +149,14 @@ def test_confirmed_safety_and_floor(catalog, post):
         post.side_effect = failure(400, code)
         with pytest.raises(images.ImageError):
             generate_album_image(library, cache, 1)
-        with closing(library.connect()) as db:
-            row = scoring.diagnostics(db, scoring.Settings())[0]
-            assert row['reliability'] == 0 and row['safety'] == i
-            assert row['weight'] == pytest.approx(1 - 0.6 * i / (i + 4))
-            assert (
-                scoring.diagnostics(db, scoring.Settings(safety_penalty_weight=10))[0][
-                    'weight'
-                ]
-                == 0.05
-            )
-            assert (
-                scoring.diagnostics(db, scoring.Settings(safety_penalty_weight=0))[0][
-                    'weight'
-                ]
-                == 1
-            )
+        pools = scores(library)
+        for kind in ('band', 'album'):
+            affected, unaffected = pools[kind]
+            assert affected['safety'] == i
+            assert affected['weight'] == pytest.approx(1 / (1 + 0.6 * i))
+            assert unaffected['weight'] == 1
+    assert scores(library, safety_penalty_weight=10)['band'][0]['weight'] == 0.05
+    assert scores(library, safety_penalty_weight=0)['album'][0]['weight'] == 1
     assert post.call_count == 3
 
 
@@ -175,11 +169,10 @@ def test_responses_filter(catalog, post):
     }
     with pytest.raises(images.ImageError):
         generate_album_image(library, cache, 1)
-    with closing(library.connect()) as db:
-        assert scoring.diagnostics(db, scoring.Settings())[0]['safety'] == 1
+    assert scores(library)['band'][0]['safety'] == 1
 
 
-def test_cache_hits_and_upload_retries_do_not_vote_for_reliability(catalog, post, r2):
+def test_success_cache_hits_and_upload_retries_leave_ratings_neutral(catalog, post, r2):
     library, cache = catalog
     r2.put_object.side_effect = images.ClientError(
         {'Error': {'Code': '500'}}, 'PutObject'
@@ -191,33 +184,55 @@ def test_cache_hits_and_upload_retries_do_not_vote_for_reliability(catalog, post
         generate_album_image(library, cache, 2, 'a', '#music')
     post.assert_called_once()
     with closing(library.connect()) as db:
-        row = scoring.diagnostics(db, scoring.Settings())[1]
-        assert row['fresh'] and row['attempts'] == row['successes'] == 1
-        assert row['weight'] == pytest.approx(1.08)
+        assert scores(library)['album'][1]['weight'] == 1
+        assert db.execute('SELECT count(*) FROM music_attempts').fetchone()[0] == 1
         assert tuple(
             db.execute('SELECT image_id, source FROM music_attempts').fetchone()
         ) == (1, 'irc')
 
 
-def test_command_uses_live_settings_and_explicit_lookup(catalog, post, config):
+def test_live_settings_pick_independent_quotes_and_keep_explicit_lookup(
+    catalog, music_store, config, post
+):
     library, cache = catalog
     config['irc_generation_standalone'] = True
-    for album_id in (1, 2):
+    generate_album_image(library, cache, 1)
+    with closing(library.connect()) as db, db:
+        scoring.Settings(recent_quote_probability=1).save(db)
+    for kind, value in [('band', 'First'), ('album', 'Blue'), ('band', 'Second')]:
+        music_store.add(value, library=kind)
+    assert 'Album: Old' in images.music('#music', 'a', '#1')
+    result = images.music('#music', 'a')
+    assert 'Album: Blue; #3' in result
+    assert library.get_album(3)['artist_name'] in ('First', 'Second')
+    assert 'Album cover queued' in images.music('#music', 'a')
+    assert library.get_album(4)['artist_name'] != library.get_album(3)['artist_name']
+    assert not any(q['waiting'] for q in scores(library)['band'])
+    post.assert_called_once()
+
+
+def test_votes_follow_each_quote_across_different_partners(catalog, post):
+    library, cache = catalog
+    third = library.create_album('Other', 'Old')
+    for album_id in (1, 2, third['id']):
         generate_album_image(library, cache, album_id)
-    for probability, title in [(0, 'Old'), (1, 'New')]:
-        with closing(library.connect()) as db, db:
-            scoring.Settings(
-                new_album_selection_probability=probability,
-                established_album_selection_probability=1 - probability,
-            ).save(db)
-        assert f'Album: {title}' in images.music('#music', 'a')[0]
-        assert 'Album: Old' in images.music('#music', 'a', '#1')
-        with closing(library.connect()) as db:
-            assert (
-                db.execute('SELECT count(*) FROM music_selections').fetchone()[0]
-                == probability + 1
-            )
-    assert post.call_count == 2
+
+    def up(image_id):
+        return images.music('#test', 'nick', f'up {image_id}', irc_account='user')
+
+    up(1)  # Band / Old
+    pools = scores(library)
+    for pool in pools.values():
+        assert [q['up'] for q in pool] == [1, 0]
+        assert pool[0]['chance'] > pool[1]['chance']
+    up(2)  # Band / New
+    up(3)  # Other / Old
+    for pool in scores(library).values():
+        assert [q['up'] for q in pool] == [2, 1]
+        assert [q['weight'] for q in pool] == pytest.approx([1.7, 1.35])
+    images.music('#test', 'nick', 'unvote 1', irc_account='user')
+    for pool in scores(library).values():
+        assert [q['chance'] for q in pool] == [0.5, 0.5]
 
 
 def test_account_votes_and_aggregation(catalog, post, config):
@@ -240,20 +255,12 @@ def test_account_votes_and_aggregation(catalog, post, config):
     assert '1 up, 0 down' in command('up 1', 'a')
     for i in range(20):
         command('down 2', str(i))
-    assert '0 up, 20 down, score -0.833' in command('score 2')
-    with closing(library.connect()) as db:
-        rows = scoring.diagnostics(db, scoring.Settings(new_album_window_days=60))
-        assert rows[0]['community'] == 0
-        assert (rows[1]['up'], rows[1]['down']) == (1, 20)
-        assert rows[1]['community'] == pytest.approx((1 / 5 - 20 / 24) / 2)
-        scoring.Selection(rows, scoring.Settings())
-        assert rows[1]['chance'] < rows[0]['chance']
-        assert (
-            scoring.diagnostics(db, scoring.Settings(community_feedback_weight=0))[1][
-                'weight'
-            ]
-            == 1
-        )
+    assert '0 up, 20 down, net -20' in command('score 2')
+    pools = scores(library)
+    for row in (pools['band'][0], pools['album'][1]):
+        assert (row['up'], row['down']) == (1, 20)
+        assert row['chance'] < 0.5
+    assert scores(library, community_feedback_weight=0)['album'][1]['weight'] == 1
 
 
 def test_server_account_dispatch(catalog, post, config, monkeypatch):
@@ -286,14 +293,14 @@ def test_server_account_dispatch(catalog, post, config, monkeypatch):
 @pytest.mark.parametrize(
     'key,invalid',
     [
-        ('new_album_window_days', 0),
-        ('new_album_window_days', 1.2),
-        ('reliability_weight', 'nan'),
+        ('recent_quote_minutes', 0),
+        ('recent_quote_minutes', 1.2),
+        ('recent_quote_probability', 'nan'),
         ('community_feedback_weight', '-inf'),
         ('safety_penalty_weight', 11),
         ('minimum_selection_weight', 0),
-        ('new_album_selection_probability', 1.1),
-        ('established_album_selection_probability', 0.5),
+        ('recent_quote_probability', 1.1),
+        ('recent_quote_probability', -0.5),
     ],
 )
 def test_validation(key, invalid):
@@ -315,28 +322,29 @@ def test_admin_settings_and_diagnostics(web):
     web.login()
     assert web.base + path in web.request('/')['body']
     library = MusicLibrary(images.image_database_path(pmxbot.config))
-    library.create_album('Untrusted <tag>', 'Album')
-    with closing(library.connect()) as db, db:
-        db.execute(
-            "UPDATE albums SET created_at = datetime('now', '-7 days') WHERE id=1"
+    with closing(quotes.SQLiteQuotes(pmxbot.config.database)) as store:
+        store.db.execute(
+            "INSERT INTO quotes(library,quote) VALUES ('band','Untrusted <tag>')"
         )
-    data = dict(
-        asdict(scoring.Settings()), new_album_window_days=3, operation='preview'
-    )
+        store.db.execute(
+            "INSERT INTO quotes(library,quote,added_at) VALUES ('band','Recent',datetime('now','-7 minutes'))"
+        )
+        store.db.execute("INSERT INTO quotes(library,quote) VALUES ('album','Title')")
+    data = dict(asdict(scoring.Settings()), recent_quote_minutes=3, operation='preview')
     assert web.request(path, 'POST', data)['status'] == 403
     data['csrf_token'] = web.token(path)
     preview = web.request(path, 'POST', data)
     assert preview['status'] == 200
-    assert 'Unsaved preview' in preview['body'] and '33.3%' in preview['body']
+    assert 'Unsaved preview' in preview['body'] and '50%' in preview['body']
     assert 'Untrusted &lt;tag&gt;' in preview['body']
-    assert '2 new' in web.request(path)['body']
+    assert '90%' in web.request(path)['body']
     data['operation'] = 'save'
-    error = web.request(path, 'POST', dict(data, reliability_weight='nan'))
+    error = web.request(path, 'POST', dict(data, recent_quote_probability='nan'))
     assert error['status'] == 400 and 'finite number' in error['body']
     assert web.request(path, 'POST', data)['status'] == 303
-    assert '1 established' in web.request(path)['body']
+    assert '50%' in web.request(path)['body']
     with closing(library.connect()) as db:
-        assert scoring.Settings.load(db).new_album_window_days == 3
+        assert scoring.Settings.load(db).recent_quote_minutes == 3
         assert not db.execute('SELECT * FROM music_selections').fetchall()
         assert not db.execute('SELECT * FROM music_attempts').fetchall()
     assert web.request(path, 'POST', dict(data, operation='reset'))['status'] == 303

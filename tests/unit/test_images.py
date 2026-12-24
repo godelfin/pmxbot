@@ -58,8 +58,8 @@ def test_music_prompt_and_shared_worker(
             (album_library, 'Second Album'),
         ],
     )
-    choose = Mock(side_effect=[1, 0])
-    monkeypatch.setattr(quotes.random, 'randrange', choose)
+    choose = Mock(side_effect=['Second Band', 'First Album'])
+    monkeypatch.setattr(images.music_scoring, 'draw', choose)
     thread = Mock()
     monkeypatch.setattr(images.threading, 'Thread', thread)
     try:
@@ -91,7 +91,9 @@ def test_music_prompt_and_shared_worker(
             else ''
         )
         assert (channel, nick) == ('#test', 'alice')
-        assert choose.call_count == (0 if existing else 2)
+        assert [
+            [q['text'] for q in call.args[0]] for call in choose.call_args_list
+        ] == [['First Band', 'Second Band'], ['First Album', 'Second Album']]
         assert 'queued' in images._start_image(
             'cat', '#test', 'bob', 'Looking up your image…'
         )
@@ -107,12 +109,13 @@ def test_music_empty_library(config, music_store, monkeypatch, missing):
             "INSERT INTO quotes (library, quote) VALUES ('band', 'A Band')"
         )
     start = Mock()
-    monkeypatch.setattr(images, '_start_image', start)
+    monkeypatch.setattr(images.threading, 'Thread', start)
     assert (
         images.music('#test', 'alice')
         == f'No {missing} entries found. Add one with !{missing} add: <text>.'
     )
     start.assert_not_called()
+    assert not images._busy.locked()
 
 
 def test_music_disabled(config, monkeypatch):

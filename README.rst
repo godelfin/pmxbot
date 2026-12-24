@@ -286,11 +286,15 @@ external deletion; delete the corresponding SQLite row to generate a new
 image. Files and rows are retained until manually removed. Use one bot process
 per cache; simultaneous processes sharing a cache are not coordinated.
 
-``!music`` draws a saved album, favoring recently added releases by default.
-Generation outcomes and IRC votes adjust the odds within each age group.
-When the catalog is empty, the first draw pairs random band and album quotes
-from the configured libraries. Add further releases through Create album or
-the music library. Both worker modes keep their existing caching behavior.
+``!music`` picks a random band and album title independently from their
+quote libraries. For 15 minutes after you add a quote, it gets priority
+until its first selection. By default, waiting quotes share 80% of draws
+in their library. The remaining draws use all quotes. When no quotes are
+waiting, all draws use the full library.
+
+An upvote improves the odds of both the band and the title with any
+future partner. Downvotes and confirmed safety rejections reduce their
+odds. The bot saves new combinations and reuses existing albums.
 
 Use ``!music up 42``, ``!music down 42``, ``!music unvote 42`` or
 ``!music score 42`` with the **image ID** in the announcement. Vote changes
@@ -325,8 +329,7 @@ rejected when recording a link.
 Completed music migrations are no longer run at startup. Obsolete scalar columns
 in older ``albums`` tables are ignored; fresh databases omit them. Older branch
 code must not write to a migrated database. There is no revision/version model, preferred
-image, or semantic ordering of images. There are no new IRC commands or
-delayed-generation workflows.
+image, or semantic ordering of images.
 
 Album IDs identify artist/title pairs rather than individual rendered images.
 Album and image IDs are independent. New album IDs follow the album sequence;

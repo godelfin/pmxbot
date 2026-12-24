@@ -36,14 +36,15 @@ tbody tr:nth-child(even) th { background: #f4f6f8; }
   th, td { padding: .5rem; }
 }
 tbody tr:nth-child(even) { background: #f4f6f8; }
-time { white-space: nowrap; }
+td { white-space: nowrap; }
+summary { cursor: pointer; margin-bottom: .75rem; }
 </style>
 </head>
 <body>
 {% include "auth_nav.html" %}
 <main>
 <h1>Adaptive Music Scoring</h1>
-<p>Choose how often <code>!music</code> draws from each pool. Within a pool, higher weights give albums a greater chance of selection.</p>
+<p><code>!music</code> picks a band and an album title independently. Each image vote counts for both quotes, even when they appear with different partners.</p>
 {% if error %}<p role="alert">{{ error }} The diagnostics use saved settings.</p>{% endif %}
 <form class="panel" method="post" action="{{ base }}/admin/music_scoring">
 <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
@@ -52,45 +53,45 @@ time { white-space: nowrap; }
 <label>{{ label }}<input type="number" step="any" name="{{ key }}" value="{{ values.get(key, '') }}" required>
 <small>{{ description }}</small></label>
 {% endmacro %}
-{{ setting('new_album_window_days', 'New album window (days)', 'Use 1 to 3650 days. Age starts when the album enters the database.') }}
-{{ setting('new_album_selection_probability', 'New album probability', 'Use 0 to 1. For example, 0.667 gives new albums about two draws in three.') }}
-{{ setting('established_album_selection_probability', 'Established album probability', 'Both probabilities must total 1. An empty pool gives all draws to the other pool.') }}
-{{ setting('reliability_weight', 'Reliability weight', 'From 0 to 10. Higher values favor successful generations over invalid requests.') }}
-{{ setting('community_feedback_weight', 'Community feedback weight', 'From 0 to 10. Larger values give IRC votes more influence in either direction.') }}
-{{ setting('safety_penalty_weight', 'Safety rejection penalty weight', 'From 0 to 10. Higher values reduce the chances of repeatedly rejected albums.') }}
-{{ setting('minimum_selection_weight', 'Minimum selection weight', 'From 0.0001 to 1. Raise the floor to give low-scoring albums more chances.') }}
+{{ setting('recent_quote_minutes', 'New quote window (minutes)', 'Give each new quote priority until its first selection or the end of this window. Use 1 to 1440 minutes.') }}
+{{ setting('recent_quote_probability', 'New quote probability', 'Use 0 to 1. At 0.8, waiting quotes share 80% of draws in their library. The rest draw from everyone.') }}
 </div>
+<details style="margin-top: 1rem">
+<summary>Adjust voting and safety weights</summary>
+<div class="fields">
+{{ setting('community_feedback_weight', 'Vote weight', 'From 0 to 10. Higher values give net votes more influence.') }}
+{{ setting('safety_penalty_weight', 'Safety penalty', 'From 0 to 10. Higher values reduce the chances of quotes with confirmed safety rejections.') }}
+{{ setting('minimum_selection_weight', 'Minimum weight', 'From 0.0001 to 1. A higher floor gives low-rated quotes more chances.') }}
+</div>
+</details>
 <div class="actions">
 <button name="operation" value="preview">Preview chances</button>
 <button name="operation" value="save">Save settings</button>
 <button name="operation" value="reset" formnovalidate>Restore defaults</button>
 </div>
 </form>
-<h2>Album diagnostics</h2>
+<h2>Quote diagnostics</h2>
 {% if preview %}<p role="status">Unsaved preview. Selection history and artwork are unchanged.</p>{% endif %}
-<p>{{ pools[true]|length }} new · {{ pools[false]|length }} established · All dates in UTC</p>
-<details>
-<summary>How are weights calculated?</summary>
-<p>Start at 1. Add {{ settings.reliability_weight }} × reliability and {{ settings.community_feedback_weight }} × feedback. Subtract {{ settings.safety_penalty_weight }} × penalty. Keep at least {{ settings.minimum_selection_weight }}.</p>
-<p>Reliability is successes minus invalid requests divided by their combined count plus 4. Feedback averages the same calculation for up and down votes on each rated image. Penalty is confirmed rejections divided by rejections plus 4. Other failures have no effect.</p>
-<p>Chance is the pool probability multiplied by the album’s share of the pool’s total weight.</p>
-</details>
-{% if rows %}
-<div class="catalog" role="region" aria-label="Album selection probabilities" tabindex="0">
+<p>Chance is the probability of choosing a quote on the next draw from its library. All times are UTC.</p>
+{% for kind, pool in pools.items() %}
+<h3>{{ 'Bands' if kind == 'band' else 'Album titles' }} ({{ pool|length }})</h3>
+{% if pool %}
+<div class="catalog" role="region" aria-label="{{ kind|capitalize }} selection probabilities" tabindex="0">
 <table>
-<thead><tr><th>Artist / Album</th><th>Pool</th><th>Chance</th><th>Weight</th><th>Reliability</th><th>Feedback</th><th>Penalty</th><th>Attempts</th><th>Successes</th><th>Invalid</th><th>Safety rejections</th><th>Up</th><th>Down</th><th>Added</th><th>Last selected</th></tr></thead>
+<thead><tr><th>Quote</th><th>Chance</th><th>Priority</th><th>Net votes</th><th>Up</th><th>Down</th><th>Safety rejections</th><th>Weight</th><th>Added</th><th>Last selected</th></tr></thead>
 <tbody>
-{% for row in rows %}
-<tr><th scope="row"><a href="{{ base }}/albums/{{ row.id }}">{{ row.artist }} — {{ row.title }}</a></th>
-<td>{{ 'New' if row.fresh else 'Established' }}</td>
+{% for row in pool|sort(attribute='chance', reverse=true) %}
+<tr><th scope="row">{{ row.text }}</th>
 <td>{{ '%.4g'|format(row.chance * 100) }}%</td>
-{% for field in ('weight', 'reliability', 'community', 'penalty') %}<td>{{ '%.4f'|format(row[field]) }}</td>{% endfor %}
-{% for field in ('attempts', 'successes', 'invalid', 'safety', 'up', 'down') %}<td>{{ row[field] }}</td>{% endfor %}
-<td><time>{{ row.created_at or 'Unknown' }}</time></td><td><time>{{ row.last_selected or 'Never' }}</time></td></tr>
+<td>{{ 'Waiting' if row.waiting else 'Normal' }}</td>
+<td>{{ row.up - row.down }}</td><td>{{ row.up }}</td><td>{{ row.down }}</td><td>{{ row.safety }}</td>
+<td>{{ '%.3f'|format(row.weight) }}</td>
+<td>{{ row.added_at or 'Unknown' }}</td><td>{{ row.last_selected or 'Never' }}</td></tr>
 {% endfor %}
 </tbody></table>
 </div>
-{% else %}<p>No albums have been added yet.</p>{% endif %}
+{% else %}<p>No quotes in this library. Add one with <code>!{{ kind }} add: &lt;text&gt;</code>.</p>{% endif %}
+{% endfor %}
 </main>
 </body>
 </html>

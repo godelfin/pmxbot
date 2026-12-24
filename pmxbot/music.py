@@ -8,7 +8,6 @@ from contextlib import closing
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
-from . import music_scoring
 from .styles import ALBUM_ART_STYLES
 
 
@@ -152,7 +151,9 @@ class MusicLibrary:
                 created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
             )'''
             )
-            music_scoring.initialize(db)
+            from .music_scoring import initialize
+
+            initialize(db)
             db.commit()
         except Exception:
             db.rollback()

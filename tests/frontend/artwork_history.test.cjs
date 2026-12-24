@@ -700,22 +700,25 @@ for (const width of [360, 1400]) test(`prompt rules and permission forms are usa
   await page.close();
 });
 
-for (const width of [360, 1400]) test(`adaptive scoring preview and album diagnostics at ${width}px`, async () => {
+for (const width of [360, 1400]) test(`adaptive scoring preview and quote diagnostics at ${width}px`, async () => {
   const page = await setup({width});
   await page.goto('http://album.test/bot/admin/music_scoring');
   assert.equal(await page.getByRole('heading', {name: 'Adaptive Music Scoring'}).count(), 1);
   assert.equal(await page.locator('body').evaluate(body => body.scrollWidth <= window.innerWidth), true);
   const form = page.locator('main form');
-  assert.equal(await form.locator('input[type=number]').count(), 7);
-  await form.locator('[name=reliability_weight]').fill('0.2');
+  assert.equal(await form.locator('input[type=number]').count(), 5);
+  await form.locator('[name=recent_quote_probability]').fill('0.4');
+  await page.locator('summary').click();
+  await form.locator('[name=community_feedback_weight]').fill('0.2');
   await form.evaluate(node => node.addEventListener('submit', event => {
     event.preventDefault();
     window.preview = Object.fromEntries(new FormData(node, event.submitter));
   }));
   await form.getByRole('button', {name: 'Preview chances'}).click();
   assert.equal(await page.evaluate(() => window.preview.operation), 'preview');
-  assert.equal(await page.evaluate(() => window.preview.reliability_weight), '0.2');
-  await page.locator('summary').click();
+  assert.equal(await page.evaluate(() => window.preview.recent_quote_probability), '0.4');
+  assert.equal(await page.evaluate(() => window.preview.community_feedback_weight), '0.2');
+  assert.ok(await page.getByRole('region', {name: 'Band selection probabilities'}).isVisible());
   const catalog = page.getByRole('region', {name: 'Album selection probabilities'});
   assert.ok(await catalog.locator('tbody tr').count() > 0);
   await catalog.getByText('Last selected', {exact: true}).scrollIntoViewIfNeeded();

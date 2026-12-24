@@ -545,7 +545,7 @@ def image_metadata(image):
 class AdminPages:
     @cherrypy.expose
     def music_scoring(self, csrf_token='', operation='', **values):
-        from pmxbot.music_scoring import Settings, Selection, diagnostics
+        from pmxbot.music_scoring import Settings, quote_pools
 
         cherrypy.lib.cptools.allow(['GET', 'HEAD', 'POST'])
         auth.require_admin()
@@ -572,16 +572,14 @@ class AdminPages:
                         settings.save(db)
                         db.commit()
                         auth.redirect(pmxbot.config.web_base + '/admin/music_scoring')
-            rows = diagnostics(db, settings)
-            selection = Selection(rows, settings)
+            pools = quote_pools(db, settings, pmxbot.config.get('quote_libraries', {}))
         return (
             jenv.overlay(autoescape=True)
             .get_template('admin_music_scoring.html')
             .render(
                 settings=asdict(settings),
                 values=values if error else asdict(settings),
-                rows=rows,
-                pools=selection.pools,
+                pools=pools,
                 preview=operation == 'preview' and not error,
                 error=error,
                 **get_context(),
