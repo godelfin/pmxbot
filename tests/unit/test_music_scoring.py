@@ -229,10 +229,49 @@ def test_votes_follow_each_quote_across_different_partners(catalog, post):
     up(3)  # Other / Old
     for pool in scores(library).values():
         assert [q['up'] for q in pool] == [2, 1]
-        assert [q['weight'] for q in pool] == pytest.approx([1.7, 1.35])
+        assert [q['feedback'] for q in pool] == pytest.approx([2 / 6, 1 / 5])
+        assert [q['weight'] for q in pool] == pytest.approx([1 + 0.35 / 3, 1.07])
     images.music('#test', 'nick', 'unvote 1', irc_account='user')
     for pool in scores(library).values():
         assert [q['chance'] for q in pool] == [0.5, 0.5]
+
+
+def rated_quote(up, down, safety=0):
+    return {
+        'up': up,
+        'down': down,
+        'safety': safety,
+        'added_at': None,
+        'last_selected': None,
+    }
+
+
+@pytest.mark.parametrize(
+    'up,down,feedback',
+    [(0, 0, 0), (1, 0, 0.2), (0, 1, -0.2), (51, 50, 1 / 105), (1000, 1000, 0)],
+)
+def test_feedback_smoothed_by_total_votes(up, down, feedback):
+    quote = rated_quote(up, down)
+    scoring._set_chances([quote], scoring.Settings(), '2026-01-01', '2026-01-02')
+    assert quote['feedback'] == pytest.approx(feedback)
+
+
+def test_heavy_voting_has_bounded_influence():
+    popular = rated_quote(1_000_000, 0)
+    unpopular = rated_quote(0, 1_000_000)
+    neutral = rated_quote(0, 0)
+    pool = [popular, unpopular, neutral]
+    scoring._set_chances(pool, scoring.Settings(), '2026-01-01', '2026-01-02')
+    assert 1.34 < popular['weight'] < 1.35
+    assert 1 / 1.35 < unpopular['weight'] < 0.75
+    assert popular['chance'] / neutral['chance'] < 1.35
+    assert sum(q['chance'] for q in pool) == pytest.approx(1)
+
+    rejected = rated_quote(1_000_000, 0, safety=1)
+    scoring._set_chances(
+        [rejected, neutral], scoring.Settings(), '2026-01-01', '2026-01-02'
+    )
+    assert rejected['chance'] < neutral['chance']
 
 
 def test_account_votes_and_aggregation(catalog, post, config):
@@ -259,6 +298,7 @@ def test_account_votes_and_aggregation(catalog, post, config):
     pools = scores(library)
     for row in (pools['band'][0], pools['album'][1]):
         assert (row['up'], row['down']) == (1, 20)
+        assert row['feedback'] == pytest.approx(-19 / 25)
         assert row['chance'] < 0.5
     assert scores(library, community_feedback_weight=0)['album'][1]['weight'] == 1
 

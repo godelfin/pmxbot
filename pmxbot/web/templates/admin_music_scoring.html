@@ -59,7 +59,7 @@ summary { cursor: pointer; margin-bottom: .75rem; }
 <details style="margin-top: 1rem">
 <summary>Adjust voting and safety weights</summary>
 <div class="fields">
-{{ setting('community_feedback_weight', 'Vote weight', 'From 0 to 10. Higher values give net votes more influence.') }}
+{{ setting('community_feedback_weight', 'Vote weight', 'From 0 to 10. At 0.35, votes can raise the normal weight by at most 35%.') }}
 {{ setting('safety_penalty_weight', 'Safety penalty', 'From 0 to 10. Higher values reduce the chances of quotes with confirmed safety rejections.') }}
 {{ setting('minimum_selection_weight', 'Minimum weight', 'From 0.0001 to 1. A higher floor gives low-rated quotes more chances.') }}
 </div>
@@ -73,17 +73,19 @@ summary { cursor: pointer; margin-bottom: .75rem; }
 <h2>Quote diagnostics</h2>
 {% if preview %}<p role="status">Unsaved preview. Selection history and artwork are unchanged.</p>{% endif %}
 <p>Chance is the probability of choosing a quote on the next draw from its library. All times are UTC.</p>
+<p>Feedback ranges from −1 to +1. We divide net votes by the total vote count plus four to temper early votes.</p>
 {% for kind, pool in pools.items() %}
 <h3>{{ 'Bands' if kind == 'band' else 'Album titles' }} ({{ pool|length }})</h3>
 {% if pool %}
 <div class="catalog" role="region" aria-label="{{ kind|capitalize }} selection probabilities" tabindex="0">
 <table>
-<thead><tr><th>Quote</th><th>Chance</th><th>Priority</th><th>Net votes</th><th>Up</th><th>Down</th><th>Safety rejections</th><th>Weight</th><th>Added</th><th>Last selected</th></tr></thead>
+<thead><tr><th>Quote</th><th>Chance</th><th>Priority</th><th>Feedback</th><th>Net votes</th><th>Up</th><th>Down</th><th>Safety rejections</th><th>Weight</th><th>Added</th><th>Last selected</th></tr></thead>
 <tbody>
 {% for row in pool|sort(attribute='chance', reverse=true) %}
 <tr><th scope="row">{{ row.text }}</th>
 <td>{{ '%.4g'|format(row.chance * 100) }}%</td>
 <td>{{ 'Waiting' if row.waiting else 'Normal' }}</td>
+<td>{{ '%+.3f'|format(row.feedback) }}</td>
 <td>{{ row.up - row.down }}</td><td>{{ row.up }}</td><td>{{ row.down }}</td><td>{{ row.safety }}</td>
 <td>{{ '%.3f'|format(row.weight) }}</td>
 <td>{{ row.added_at or 'Unknown' }}</td><td>{{ row.last_selected or 'Never' }}</td></tr>

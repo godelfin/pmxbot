@@ -239,14 +239,13 @@ def _set_chances(pool, settings, start, now):
         quote['waiting'] = (
             start <= added <= now and (quote['last_selected'] or '') < added
         )
-        net = quote['up'] - quote['down']
-        bonus = settings.community_feedback_weight * max(net, 0)
-        penalty = (
-            settings.community_feedback_weight * max(-net, 0)
-            + settings.safety_penalty_weight * quote['safety']
-        )
+        # Two prior votes on each side temper small samples and bound feedback.
+        up, down = quote['up'], quote['down']
+        quote['feedback'] = (up - down) / (up + down + 4)
+        adjustment = settings.community_feedback_weight * quote['feedback']
+        penalty = max(-adjustment, 0) + settings.safety_penalty_weight * quote['safety']
         quote['weight'] = max(
-            settings.minimum_selection_weight, (1 + bonus) / (1 + penalty)
+            settings.minimum_selection_weight, (1 + max(adjustment, 0)) / (1 + penalty)
         )
     waiting = sum(q['waiting'] for q in pool)
     boost = settings.recent_quote_probability if waiting else 0

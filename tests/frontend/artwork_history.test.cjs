@@ -720,6 +720,8 @@ for (const width of [360, 1400]) test(`adaptive scoring preview and quote diagno
   assert.equal(await page.evaluate(() => window.preview.community_feedback_weight), '0.2');
   assert.ok(await page.getByRole('region', {name: 'Band selection probabilities'}).isVisible());
   const catalog = page.getByRole('region', {name: 'Album selection probabilities'});
+  assert.equal(await catalog.getByRole('columnheader', {name: 'Feedback'}).count(), 1);
+  assert.equal(await catalog.getByText('+0.000', {exact: true}).count(), 1);
   assert.ok(await catalog.locator('tbody tr').count() > 0);
   await catalog.getByText('Last selected', {exact: true}).scrollIntoViewIfNeeded();
   assert.ok(await catalog.evaluate(node => node.scrollLeft > 0 || node.scrollWidth <= node.clientWidth));

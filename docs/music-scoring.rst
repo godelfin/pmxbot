@@ -66,16 +66,25 @@ to favor positive net votes or the safety penalty to discourage rejected
 quotes. Both accept 0 through 10. The minimum weight keeps poorly rated
 quotes eligible and accepts 0.0001 through 1.
 
+The bot divides net votes by the total number of votes plus four. This
+is equivalent to starting with two votes on each side. It tempers the
+first few votes and keeps feedback between −1 and +1 regardless of how
+many images or votes a quote accumulates. The extra votes appear only
+in the calculation. IRC and the admin page still show actual counts.
+
 The default calculation for each quote is::
 
-    net = upvotes - downvotes
-    bonus = 0.35 * max(net, 0)
-    penalty = 0.35 * max(-net, 0) + 0.60 * safety_rejections
+    feedback = (upvotes - downvotes) / (upvotes + downvotes + 4)
+    bonus = 0.35 * max(feedback, 0)
+    penalty = 0.35 * max(-feedback, 0) + 0.60 * safety_rejections
     weight = max(0.05, (1 + bonus) / (1 + penalty))
 
-A neutral quote weighs 1. One upvote raises it to 1.35. One rejection
-on a neutral quote lowers it to 0.625. In a normal draw the chance is the
-quote's weight divided by the total weight of its library.
+A quote with no votes or rejections weighs 1. One upvote raises it to
+1.07. Even 100 upvotes with no downvotes raise it only to about 1.337.
+With the default vote weight, votes alone keep the weight between about
+0.741 and 1.35. One confirmed rejection on a neutral quote lowers its
+weight to 0.625. In a normal draw the chance is the quote's weight
+divided by the total weight of its library.
 
 Storage
 -------
