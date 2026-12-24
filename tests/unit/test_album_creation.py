@@ -161,6 +161,11 @@ def test_complete_creation(creation):
     assert result[0] == '#music'
     assert 'New album created by Alice: New Band — New Album' in result[1]
     assert result[2] == f"https://gallery.example/bot/albums/{album['id']}"
+    assert f"Image #{image['id']}" in result[3]
+    with sqlite3.connect(cache.database) as db:
+        assert db.execute(
+            "SELECT album_id, image_id, outcome FROM music_attempts WHERE source='manual'"
+        ).fetchall() == [(album['id'], image['id'], 'success')]
     assert list(images.durable_music_results()) == []
 
 

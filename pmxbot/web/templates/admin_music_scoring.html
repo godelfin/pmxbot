@@ -1,0 +1,96 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Adaptive Music Scoring</title>
+<style>
+body { margin: 0; font: .9rem/1.5 Verdana, Arial, sans-serif; color: #252b34; background: #f4f6f8; }
+main { max-width: 70rem; margin: auto; padding: 1rem; }
+h1 { font-size: 1.55rem; margin-top: 0; }
+h2 { font-size: 1.25rem; margin: 2rem 0 .4rem; }
+.panel, .catalog { background: white; border: 1px solid #d4dbe2; border-radius: .5rem; }
+.panel { padding: 1rem; }
+.fields { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(100%, 19rem),1fr)); gap: 1.25rem; }
+.fields label { display: grid; gap: .35rem; align-content: start; font-weight: bold; }
+small { font-weight: normal; color: #465667; font-size: .82rem; }
+.panel input, .panel button { font: inherit; padding: .6rem; border: 1px solid #8a9baa; border-radius: .3rem; min-width: 0; }
+.panel input { font-weight: normal; }
+.actions { display: flex; flex-wrap: wrap; gap: .75rem; margin-top: 1.25rem; }
+.panel button { cursor: pointer; color: #135ba1; background: white; border-color: #135ba1; }
+button[value=save] { background: #135ba1; color: white; }
+:focus-visible { outline: 3px solid #135ba1; outline-offset: 3px; }
+[role=alert], [role=status] { padding: .75rem; background: #e1eefb; }
+[role=alert] { color: #842626; background: #fff2f2; }
+.catalog { overflow: auto; max-height: 65vh; }
+table { width: 100%; border-spacing: 0; font-variant-numeric: tabular-nums; font-size: .82rem; }
+th, td { padding: .75rem; text-align: right; border-bottom: 1px solid #d4dbe2; }
+thead th { position: sticky; top: 0; background: #dfe6ed; }
+th:first-child { text-align: left; width: 12rem; min-width: 12rem; overflow-wrap: anywhere; position: sticky; left: 0; }
+thead th { z-index: 1; }
+thead th:first-child { z-index: 2; }
+tbody th { background: white; }
+tbody tr:nth-child(even) th { background: #f4f6f8; }
+@media (max-width: 36rem) {
+  th:first-child { min-width: 7rem; width: 7rem; }
+  th, td { padding: .5rem; }
+}
+tbody tr:nth-child(even) { background: #f4f6f8; }
+time { white-space: nowrap; }
+</style>
+</head>
+<body>
+{% include "auth_nav.html" %}
+<main>
+<h1>Adaptive Music Scoring</h1>
+<p>Choose how often <code>!music</code> draws from each pool. Within a pool, higher weights give albums a greater chance of selection.</p>
+{% if error %}<p role="alert">{{ error }} The diagnostics use saved settings.</p>{% endif %}
+<form class="panel" method="post" action="{{ base }}/admin/music_scoring">
+<input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+<div class="fields">
+{% macro setting(key, label, description) %}
+<label>{{ label }}<input type="number" step="any" name="{{ key }}" value="{{ values.get(key, '') }}" required>
+<small>{{ description }}</small></label>
+{% endmacro %}
+{{ setting('new_album_window_days', 'New album window (days)', 'Use 1 to 3650 days. Age starts when the album enters the database.') }}
+{{ setting('new_album_selection_probability', 'New album probability', 'Use 0 to 1. For example, 0.667 gives new albums about two draws in three.') }}
+{{ setting('established_album_selection_probability', 'Established album probability', 'Both probabilities must total 1. An empty pool gives all draws to the other pool.') }}
+{{ setting('reliability_weight', 'Reliability weight', 'From 0 to 10. Higher values favor successful generations over invalid requests.') }}
+{{ setting('community_feedback_weight', 'Community feedback weight', 'From 0 to 10. Larger values give IRC votes more influence in either direction.') }}
+{{ setting('safety_penalty_weight', 'Safety rejection penalty weight', 'From 0 to 10. Higher values reduce the chances of repeatedly rejected albums.') }}
+{{ setting('minimum_selection_weight', 'Minimum selection weight', 'From 0.0001 to 1. Raise the floor to give low-scoring albums more chances.') }}
+</div>
+<div class="actions">
+<button name="operation" value="preview">Preview chances</button>
+<button name="operation" value="save">Save settings</button>
+<button name="operation" value="reset" formnovalidate>Restore defaults</button>
+</div>
+</form>
+<h2>Album diagnostics</h2>
+{% if preview %}<p role="status">Unsaved preview. Selection history and artwork are unchanged.</p>{% endif %}
+<p>{{ pools[true]|length }} new · {{ pools[false]|length }} established · All dates in UTC</p>
+<details>
+<summary>How are weights calculated?</summary>
+<p>Start at 1. Add {{ settings.reliability_weight }} × reliability and {{ settings.community_feedback_weight }} × feedback. Subtract {{ settings.safety_penalty_weight }} × penalty. Keep at least {{ settings.minimum_selection_weight }}.</p>
+<p>Reliability is successes minus invalid requests divided by their combined count plus 4. Feedback averages the same calculation for up and down votes on each rated image. Penalty is confirmed rejections divided by rejections plus 4. Other failures have no effect.</p>
+<p>Chance is the pool probability multiplied by the album’s share of the pool’s total weight.</p>
+</details>
+{% if rows %}
+<div class="catalog" role="region" aria-label="Album selection probabilities" tabindex="0">
+<table>
+<thead><tr><th>Artist / Album</th><th>Pool</th><th>Chance</th><th>Weight</th><th>Reliability</th><th>Feedback</th><th>Penalty</th><th>Attempts</th><th>Successes</th><th>Invalid</th><th>Safety rejections</th><th>Up</th><th>Down</th><th>Added</th><th>Last selected</th></tr></thead>
+<tbody>
+{% for row in rows %}
+<tr><th scope="row"><a href="{{ base }}/albums/{{ row.id }}">{{ row.artist }} — {{ row.title }}</a></th>
+<td>{{ 'New' if row.fresh else 'Established' }}</td>
+<td>{{ '%.4g'|format(row.chance * 100) }}%</td>
+{% for field in ('weight', 'reliability', 'community', 'penalty') %}<td>{{ '%.4f'|format(row[field]) }}</td>{% endfor %}
+{% for field in ('attempts', 'successes', 'invalid', 'safety', 'up', 'down') %}<td>{{ row[field] }}</td>{% endfor %}
+<td><time>{{ row.created_at or 'Unknown' }}</time></td><td><time>{{ row.last_selected or 'Never' }}</time></td></tr>
+{% endfor %}
+</tbody></table>
+</div>
+{% else %}<p>No albums have been added yet.</p>{% endif %}
+</main>
+</body>
+</html>

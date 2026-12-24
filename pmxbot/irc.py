@@ -57,6 +57,13 @@ class Scheduler(tempora.schedule.CallbackScheduler, irc.schedule.DefaultSchedule
     pass
 
 
+def verified_account(event):
+    """Only trust the server account tag, never nicknames or client +tags."""
+    accounts = [tag['value'] for tag in event.tags if tag['key'] == 'account']
+    if len(accounts) == 1 and accounts[0] and accounts[0] != '*':
+        return accounts[0]
+
+
 class LoggingCommandBot(core.Bot, irc.bot.SingleServerIRCBot):
     def __init__(self, server, port, nickname, channels, password=None):
         ErrorReportingBuffer.install()
@@ -119,6 +126,7 @@ class LoggingCommandBot(core.Bot, irc.bot.SingleServerIRCBot):
     def on_welcome(self, connection, event):
         # save the connection object so .out has something to call
         self._conn = connection
+        connection.cap('REQ', 'account-tag')
         if pmxbot.config.get('nickserv_password'):
             msg = 'identify %s' % pmxbot.config.nickserv_password
             connection.privmsg('NickServ', msg)
@@ -178,7 +186,7 @@ class LoggingCommandBot(core.Bot, irc.bot.SingleServerIRCBot):
             return
         nick = event.source.nick
         channel = event.target
-        self.handle_action(channel, nick, msg)
+        self.handle_action(channel, nick, msg, irc_account=verified_account(event))
 
     def on_privmsg(self, connection, event):
         msg = ''.join(event.arguments)
@@ -186,7 +194,7 @@ class LoggingCommandBot(core.Bot, irc.bot.SingleServerIRCBot):
             return
         nick = event.source.nick
         channel = nick
-        self.handle_action(channel, nick, msg)
+        self.handle_action(channel, nick, msg, irc_account=verified_account(event))
 
     def on_invite(self, connection, event):
         nick = event.source.nick

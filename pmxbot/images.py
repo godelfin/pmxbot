@@ -31,7 +31,7 @@ from PIL import Image, ImageOps
 
 import pmxbot
 
-from . import quotes, urls
+from . import music_scoring, quotes, urls
 from .core import SwitchChannel, command, execdelay
 from .music import MusicLibrary, generate_album_image
 
@@ -44,6 +44,43 @@ _pending: queue.Queue[dict] = queue.Queue(maxsize=10)
 
 class ImageError(Exception):
     """An error safe to display in IRC (no provider response or credentials)."""
+
+
+class GenerationError(ImageError):
+    """Keep structured classifications separate from display diagnostics."""
+
+    def __init__(self, message, category, code=None):
+        super().__init__(message)
+        self.failure_category = category
+        self.provider_error_code = code
+
+
+def generation_error(message, status=None, body=None, timeout=False):
+    error = body.get('error') if isinstance(body, dict) else None
+    error = error if isinstance(error, dict) else {}
+    codes = (error.get('code'), error.get('type'))
+    safety = (
+        'moderation_blocked',
+        'content_policy_violation',
+        'content_filter',
+        'safety_rejection',
+    )
+    if timeout or status in (408, 504):
+        return GenerationError(message, 'timeout')
+    if status == 429 or 'rate_limit_exceeded' in codes:
+        return GenerationError(
+            message,
+            'rate_limit',
+            'rate_limit_exceeded' if 'rate_limit_exceeded' in codes else None,
+        )
+    if type(status) is int and status >= 500:
+        return GenerationError(message, 'provider_error')
+    for code in safety:
+        if code in codes:
+            return GenerationError(message, 'safety_rejection', code)
+    if status in (400, 422) or 'invalid_request_error' in codes:
+        return GenerationError(message, 'invalid_request')
+    return GenerationError(message, 'provider_error')
 
 
 def generation_metadata(image):
@@ -133,7 +170,20 @@ def post_json(url, provider, **kwargs):
     try:
         response = requests.post(url, **kwargs)
         response.raise_for_status()
-        return response.json()
+        body = response.json()
+        if provider == 'OpenAI' and isinstance(body, dict):
+            if isinstance(body.get('error'), dict) and any(
+                body['error'].get(key) for key in ('type', 'code')
+            ):
+                raise generation_error('OpenAI image request failed.', body=body)
+            details = body.get('incomplete_details')
+            if isinstance(details, dict) and details.get('reason') == 'content_filter':
+                raise GenerationError(
+                    'OpenAI image request was filtered.',
+                    'safety_rejection',
+                    'content_filter',
+                )
+        return body
     except (requests.RequestException, ValueError) as exc:
         message = f'{provider} request failed; please try again later.'
         if provider == 'OpenAI':
@@ -147,6 +197,17 @@ def post_json(url, provider, **kwargs):
             )
             # exc_info would also print arbitrary exception text and chained causes.
             log.warning('%s', message)
+            try:
+                body = response.json() if response is not None else None
+            except Exception:
+                # A malformed error body cannot replace the original diagnostic.
+                body = None
+            raise generation_error(
+                message,
+                getattr(response, 'status_code', None),
+                body,
+                isinstance(exc, requests.Timeout),
+            ) from exc
         raise ImageError(message) from exc
 
 
@@ -929,14 +990,31 @@ class ImageCache:
                     raise ImageError(
                         'Configure OPENAI_API_KEY before generating images.'
                     )
-                if previous_response_id:
-                    image, metadata = self.generate_responses(
-                        prompt, previous_response_id
-                    )
-                elif source_filename:
-                    image, metadata = self.generate_edit(prompt, source_filename)
+                if (
+                    inputs is not None
+                    and not db.execute(
+                        "SELECT 1 FROM sqlite_master WHERE name='music_attempts'"
+                    ).fetchone()
+                ):
+                    # A queued web job can be the first library access after upgrade.
+                    MusicLibrary(self.database).connect().close()
+                if parent_image_id is not None:
+                    source = 'variation'
+                elif link_album:
+                    source = 'create_new'
+                elif inputs is not None and not inputs['album_id']:
+                    source = 'manual'
                 else:
-                    image, metadata = self.generate(prompt)
+                    source = 'irc' if channel else 'album'
+                with music_scoring.attempt(db, inputs, key, source) as attempt_id:
+                    if previous_response_id:
+                        image, metadata = self.generate_responses(
+                            prompt, previous_response_id
+                        )
+                    elif source_filename:
+                        image, metadata = self.generate_edit(prompt, source_filename)
+                    else:
+                        image, metadata = self.generate(prompt)
                 if inputs is not None:
                     metadata['generation_inputs'] = inputs
                     if link_album or parent_image_id is not None:
@@ -969,6 +1047,12 @@ class ImageCache:
                         channel,
                         parent_image_id,
                     )
+                    if attempt_id is not None:
+                        db.execute(
+                            """UPDATE music_attempts SET image_id =
+                            (SELECT id FROM image_cache WHERE cache_key = ?) WHERE id = ?""",
+                            (key, attempt_id),
+                        )
                     if inputs is not None and (
                         link_album or parent_image_id is not None
                     ):
@@ -1150,11 +1234,11 @@ class ImageCache:
             )
         except ImageError as exc:
             if previous_response_id:
-                raise ImageError(
+                exc.args = (
                     'Responses continuation failed; its context may be expired, deleted, '
                     'or inaccessible in this project. No source image was uploaded. '
-                    + str(exc)
-                ) from None
+                    + str(exc),
+                )
             raise
         try:
             identifier = data['id']
@@ -1286,7 +1370,7 @@ def _generate(cache, prompt, channel, nick, album_id=None, snapshot=None):
         if album_id is None:
             result = cache.get(prompt, nick, channel)
         else:
-            url = generate_album_image(
+            record = generate_album_image(
                 MusicLibrary(cache.database),
                 cache,
                 album_id,
@@ -1295,8 +1379,9 @@ def _generate(cache, prompt, channel, nick, album_id=None, snapshot=None):
                 include_metadata=False,
                 snapshot=snapshot,
                 exact_prompt=prompt,
+                return_record=True,
             )
-            result = f'#{album_id} {url}\n{_album_url(album_id)}'
+            result = f"#{album_id} {record['hosted_url']}\n{_album_url(album_id)}\n{_vote_hint(record['id'])}"
     except ImageError as exc:
         result = str(exc)
     except Exception as exc:  # noqa: BLE001 - worker must always deliver a safe result
@@ -1314,29 +1399,67 @@ def _album_url(album_id):
     return urls.append_path(url, f'albums/{album_id}')
 
 
+def _vote_hint(image_id):
+    return f'Image #{image_id} · !music up {image_id} or !music down {image_id}'
+
+
+def _music_vote(parts, account):
+    if len(parts) != 2 or not re.fullmatch(r'#?[0-9]{1,19}', parts[1]):
+        return 'Usage: !music up|down|score|unvote <image ID>'
+    image_id = int(parts[1].lstrip('#'))
+    if not 0 < image_id < 2**63:
+        return 'Invalid image ID.'
+    try:
+        library = MusicLibrary(image_database_path(pmxbot.config))
+        with closing(library.connect()) as db, db:
+            db.execute('BEGIN IMMEDIATE')
+            up, down = music_scoring.vote(db, image_id, account, parts[0].lower())
+    except LookupError:
+        return f'Unknown album image #{image_id}.'
+    except ValueError as exc:
+        return str(exc)
+    except (sqlite3.Error, OSError, ImageError):
+        return 'Could not access image votes.'
+    return f'Image #{image_id}: {up} up, {down} down, score {music_scoring.image_score(up, down):+.3f}'
+
+
 @command()
-def music(channel, nick, rest=''):
-    "Generate a random album cover, or retrieve a cached cover: !music [album ID]."
+def music(channel, nick, rest='', irc_account=None):
+    """Select an album, look up an album ID or use up/down/score/unvote with an image ID."""
+    parts = rest.split()
+    if parts and parts[0].lower() in ('up', 'down', 'unvote', 'score'):
+        return _music_vote(parts, irc_account)
     if not pmxbot.config.get('images_enabled', False):
         return 'Image generation is disabled; configure images_enabled to enable it.'
     if rest.strip():
         value = rest.strip()
         if value.startswith('#'):
             value = value[1:]
-        if not value.isascii() or not value.isdecimal() or int(value) <= 0:
+        if not re.fullmatch(r'[0-9]{1,19}', value) or not 0 < int(value) < 2**63:
             return 'Usage: !music [album ID]'
         album_id = int(value)
         try:
             cache = ImageCache(pmxbot.config)
             album = MusicLibrary(cache.database).get_album(album_id)
-            url = cache.latest_album_image(album_id)
+            image = cache.latest_album_image_record(album_id)
         except LookupError:
             return f'Unknown album ID: #{album_id}.'
         except ImageError as exc:
             return str(exc)
         except Exception:  # noqa: BLE001 - never expose storage details in IRC
             return 'Could not look up album image; check the bot storage and configuration.'
-        return f'{_album_details(album)}; #{album_id} {url}'
+        return _cached_reply(album, image, include_id=True)
+    try:
+        library = MusicLibrary(image_database_path(pmxbot.config))
+        with closing(library.connect()) as db:
+            selected_album = music_scoring.select_album(db)
+    except (sqlite3.Error, OSError, ImageError, ValueError):
+        return 'Could not select an album. Check music storage and scoring settings.'
+    if selected_album:
+        return _start_image(
+            None, channel, nick, None, album_data={'album_id': selected_album['id']}
+        )
+    # Bootstrap an empty catalog using the original configured quote libraries.
     configured = pmxbot.config.get('quote_libraries', {})
     libraries = (
         {
@@ -1366,7 +1489,33 @@ def music(channel, nick, rest=''):
 
 
 def _album_details(album):
-    return f"Band: {album['artist_name']}; Album: {album['title']}"
+    def short(value):
+        return ' '.join(value.split()).encode()[:100].decode(errors='ignore')
+
+    return f"Band: {short(album['artist_name'])}; Album: {short(album['title'])}"
+
+
+def _cached_reply(album, image, *, include_id=False):
+    details = _album_details(album)
+    if include_id:
+        details += f"; Image #{image['id']}"
+    link = f"#{album['id']} {image['hosted_url']}"
+    reply = f'{details}; {link}'
+    return reply if len(reply.encode()) <= 400 else [details, link]
+
+
+def _selected_album(library, data, nick):
+    if 'album_id' in data:
+        return library.get_album(data['album_id'])
+    return library.create_album(**data, created_by=nick)
+
+
+def _record_selection(library, album_id):
+    try:
+        with closing(library.connect()) as db, db:
+            music_scoring.selected(db, album_id)
+    except (sqlite3.Error, OSError):
+        log.warning('Could not store last music selection')
 
 
 def _start_image(rest, channel, nick, acknowledgement, album_data=None):
@@ -1383,9 +1532,8 @@ def _start_image(rest, channel, nick, acknowledgement, album_data=None):
         album_id = None
         snapshot = None
         if album_data is not None:
-            album = MusicLibrary(cache.database).create_album(
-                **album_data, created_by=nick
-            )
+            library = MusicLibrary(cache.database)
+            album = _selected_album(library, album_data, nick)
             album_id = album['id']
             snapshot = dict(
                 album,
@@ -1422,6 +1570,8 @@ def _start_image(rest, channel, nick, acknowledgement, album_data=None):
         if started:
             _busy.release()
         return 'Could not start image request; check the image configuration.'
+    if album_id is not None:
+        _record_selection(library, album_id)
     return acknowledgement
 
 
@@ -1431,19 +1581,20 @@ def _queue_music(album_data, channel, nick):
 
         cache = ImageCache(pmxbot.config)
         library = MusicLibrary(cache.database)
-        album = library.create_album(**album_data, created_by=nick)
+        album = _selected_album(library, album_data, nick)
         try:
-            url = cache.latest_album_image(album['id'])
+            image = cache.latest_album_image_record(album['id'])
         except ImageError:
             pass  # Albums without hosted artwork still need a generation job.
         else:
-            return (
-                f"{_album_details(album)}; #{album['id']} {url}\n"
-                f"{_album_url(album['id'])}"
-            )
+            _record_selection(library, album['id'])
+            reply = _cached_reply(album, image)
+            lines = [reply] if isinstance(reply, str) else reply
+            return lines + [_album_url(album['id']), _vote_hint(image['id'])]
         JobStore(cache.database).enqueue_music(
             library.get_album(album['id']), cache, nick, channel
         )
+        _record_selection(library, album['id'])
         return f"Album cover queued... {_album_details(album)}; #{album['id']}"
     except Exception as exc:  # noqa: BLE001 - never expose credentials in IRC
         log.error('Could not enqueue IRC generation (%s)', type(exc).__name__)
@@ -1488,6 +1639,8 @@ def durable_music_results():
         return
     yield SwitchChannel(job['channel'])
     yield from f"{job['requested_by']}: {result}".splitlines()
+    if job['status'] == 'succeeded':
+        yield _vote_hint(job['result_image_id'])
 
 
 @execdelay('image results', None, 1, repeat=True)

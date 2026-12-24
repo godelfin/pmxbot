@@ -12,7 +12,7 @@ import json
 import sqlite3
 import uuid
 import re
-from dataclasses import replace
+from dataclasses import asdict, replace
 
 import cherrypy
 import jinja2.loaders
@@ -26,10 +26,10 @@ import pmxbot.styles
 import pmxbot.logging
 import pmxbot.util
 from pmxbot.favorites import FavoriteError, FavoriteStore
-from pmxbot.images import ImageCache, ImageError
+from pmxbot.images import ImageCache, ImageError, image_database_path
 from pmxbot.users import InvalidCredentials, UserError, UserStore, UsernameTaken
 from pmxbot.web import auth
-from pmxbot.music import GenerationInputs
+from pmxbot.music import GenerationInputs, MusicLibrary
 from pmxbot.jobs import GenerationExecutor, JobStore
 from pmxbot import creations, tendie, tendie_jobs
 
@@ -543,6 +543,52 @@ def image_metadata(image):
 
 
 class AdminPages:
+    @cherrypy.expose
+    def music_scoring(self, csrf_token='', operation='', **values):
+        from pmxbot.music_scoring import Settings, Selection, diagnostics
+
+        cherrypy.lib.cptools.allow(['GET', 'HEAD', 'POST'])
+        auth.require_admin()
+        if cherrypy.request.query_string:
+            raise cherrypy.HTTPError(400, 'Use a form body.')
+        if cherrypy.request.method == 'POST':
+            auth.require_csrf(csrf_token)
+            if operation not in ('preview', 'save', 'reset'):
+                raise cherrypy.HTTPError(400, 'Invalid scoring action.')
+        error = None
+        library = MusicLibrary(image_database_path(pmxbot.config))
+        with contextlib.closing(library.connect()) as db, db:
+            settings = Settings.load(db)
+            if cherrypy.request.method == 'POST':
+                try:
+                    settings = (
+                        Settings() if operation == 'reset' else Settings.parse(values)
+                    )
+                except ValueError as exc:
+                    cherrypy.response.status = 400
+                    error = str(exc)
+                else:
+                    if operation != 'preview':
+                        settings.save(db)
+                        db.commit()
+                        auth.redirect(pmxbot.config.web_base + '/admin/music_scoring')
+            rows = diagnostics(db, settings)
+            selection = Selection(rows, settings)
+        return (
+            jenv.overlay(autoescape=True)
+            .get_template('admin_music_scoring.html')
+            .render(
+                settings=asdict(settings),
+                values=values if error else asdict(settings),
+                rows=rows,
+                pools=selection.pools,
+                preview=operation == 'preview' and not error,
+                error=error,
+                **get_context(),
+            )
+            .encode('utf-8')
+        )
+
     @cherrypy.expose
     def prompt_rules(self, **params):
         from pmxbot.prompt_rules import PromptRuleStore, describe, evaluate, text

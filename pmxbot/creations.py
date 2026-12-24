@@ -170,6 +170,10 @@ def generate(job, cache, config):
             ),
         )
         album_id = cursor.lastrowid
+        db.execute(
+            'UPDATE music_attempts SET album_id = ? WHERE cache_key = ? AND album_id IS NULL',
+            (album_id, key),
+        )
         db.execute('INSERT INTO album_images VALUES (?, ?)', (album_id, key))
         image = db.execute(
             'SELECT * FROM image_cache WHERE cache_key = ?', (key,)

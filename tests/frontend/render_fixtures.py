@@ -132,7 +132,7 @@ def main():
             )
         previous_user = auth.current_user
         patch.setattr(auth, 'current_user', lambda: manager)
-        for name in ('prompt_rules', 'users'):
+        for name in ('prompt_rules', 'users', 'music_scoring'):
             output.joinpath(name + '.html').write_text(
                 request('/admin/' + name)['body'], encoding='utf-8'
             )

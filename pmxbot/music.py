@@ -8,6 +8,7 @@ from contextlib import closing
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
+from . import music_scoring
 from .styles import ALBUM_ART_STYLES
 
 
@@ -151,6 +152,7 @@ class MusicLibrary:
                 created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
             )'''
             )
+            music_scoring.initialize(db)
             db.commit()
         except Exception:
             db.rollback()
@@ -335,6 +337,7 @@ def generate_album_image(
     channel='',
     *,
     include_metadata=True,
+    return_record=False,
     snapshot=None,
     exact_prompt=None,
 ):
@@ -378,7 +381,15 @@ def generate_album_image(
         except (sqlite3.Error, OSError):
             logging.getLogger(__name__).error('Could not store album image failure')
         raise
-    library.record_image(album_id, cache.cache_key(prompt))
+    key = cache.cache_key(prompt)
+    library.record_image(album_id, key)
+    if return_record:
+        with closing(cache.read_connection()) as db:
+            return dict(
+                db.execute(
+                    'SELECT * FROM image_cache WHERE cache_key = ?', (key,)
+                ).fetchone()
+            )
     return url
 
 

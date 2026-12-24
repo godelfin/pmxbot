@@ -128,6 +128,7 @@ def test_music_persistence_settings_and_restart_delivery(
         '#music',
         f"alice: #1 {image['hosted_url']}",
         'https://bot.example.com/albums/1',
+        'Image #1 · !music up 1 or !music down 1',
     ]
     assert list(images.durable_music_results()) == []
     assert jobs.JobStore(cache.database).get(identifier)['delivered_at']
@@ -158,9 +159,11 @@ def test_existing_music_returns_artwork_without_queueing(config, post, r2):
     result = images._start_image(
         None, '#music', 'alice', None, album_data={'artist': 'Band', 'title': 'Album'}
     )
-    assert result == (
-        f'Band: Band; Album: Album; #1 {url}\nhttps://bot.example.com/albums/1'
-    )
+    assert result == [
+        f'Band: Band; Album: Album; #1 {url}',
+        'https://bot.example.com/albums/1',
+        'Image #1 · !music up 1 or !music down 1',
+    ]
     assert store.claim(('music',))['id'] == identifier
     assert store.claim(('music',)) is None
     post.assert_not_called()
@@ -182,6 +185,7 @@ def test_queued_music_reuses_artwork_saved_before_execution(config, post, r2):
         '#music',
         f'alice: #1 {url}',
         'https://bot.example.com/albums/1',
+        'Image #1 · !music up 1 or !music down 1',
     ]
     post.assert_not_called()
     r2.put_object.assert_not_called()
